@@ -2,7 +2,7 @@
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Pending%20Approval%20(Custom%20Repo)-f59e0b.svg?style=flat-square)](https://www.hacs.xyz/)
 [![Zero Helpers](https://img.shields.io/badge/Home%20Assistant-Zero%20Helpers-18BCF2.svg?style=flat-square)](https://www.home-assistant.io/)
-[![Version](https://img.shields.io/badge/version-v1.0.0-10b981.svg?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.0.1-10b981.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 
 Continuous first-person WebGL 2 POV Jeep roadtrip ambient screensaver with zero helpers.
@@ -17,7 +17,7 @@ Continuous first-person WebGL 2 POV Jeep roadtrip ambient screensaver with zero 
 
 - **100% Self-Contained (Zero Helpers):** Single-file ES module (`endless-roadtrip.js`) requiring zero `input_number`, `input_boolean`, `input_select`, or YAML helper packages.
 - **Native Edit Mode + Live Settings Gear:** Configure from Home Assistant's standard visual card editor **or** tune live at 60fps directly from wall tablets and kiosk displays via the subtle top-right **Settings Gear** drawer.
-- **Dual-Mode Persistence:** Automatically saves changes to Home Assistant Lovelace Storage (`lovelace/config/save`) with an instant `localStorage` fallback for YAML-mode or non-admin displays.
+- **Safe Persistence (`0` Dashboard Rewrites):** Saves shared card defaults via Home Assistant's native card editor (`config-changed`) and keeps Live Settings Gear overrides in card-owned state (`localStorage` + per-user `frontend/set_user_data`), leaving your Lovelace dashboard untouched.
 - **Zero-Lag Card Picker, Sections Grid & Cast Ready:** Instant static preview inside `<hui-card-picker>`, native 12-column Sections grid sizing (`getGridOptions()`), and automatic edge-to-edge scaling in Panel views and Google Cast (`<hc-main>`).
 
 ---
@@ -44,7 +44,7 @@ Hydro Blue Jeep (#0284c7) on a 6-lane divided city interstate synced live to Hom
 
 ### 4. Live Settings Gear Drawer & Factory Jeep Swatches
 
-In-card visual settings drawer inheriting native Home Assistant theme tokens with 8 factory Jeep paint swatches, biome/time/weather selectors, and instant dual-mode persistence.
+In-card visual settings drawer inheriting native Home Assistant theme tokens with 8 factory Jeep paint swatches, biome/time/weather selectors, and instant card-owned persistence.
 
 ![Live Settings Gear Drawer & Factory Jeep Swatches](https://raw.githubusercontent.com/neural-tinker/endless-roadtrip/main/dist/04-live-settings-drawer.png)
 
@@ -62,7 +62,7 @@ Automatic edge-to-edge full-viewport scaling in Home Assistant Panel views and G
 
 1. Download `endless-roadtrip.js` from the [latest release](https://github.com/neural-tinker/endless-roadtrip/releases/latest) and copy it to `<config>/www/community/endless-roadtrip/endless-roadtrip.js`.
 2. In Home Assistant, go to **Settings → Dashboards → ⋮ (top right) → Resources** and add:
-   - **URL:** `/local/community/endless-roadtrip/endless-roadtrip.js?v=1.0.0`
+   - **URL:** `/local/community/endless-roadtrip/endless-roadtrip.js?v=1.0.1`
    - **Resource type:** `JavaScript Module`
 
 ### Option 2: HACS / Home Assistant Marketplace — Custom Repository *(Pending Default Catalog Approval)*
@@ -93,7 +93,7 @@ Every setting can be adjusted visually in **Edit Mode**, live via the corner **S
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `card_id` | `string` | Auto-generated | Unique card instance ID used for Lovelace Storage & `localStorage` persistence. |
+| `card_id` | `string` | Auto-generated | Unique card instance ID used to scope per-user `frontend/set_user_data` & `localStorage` live-drawer overrides. |
 | `title` | `string` | `"Endless Roadtrip"` | Optional title pill text. |
 | `show_header` | `boolean` | `false` | Show or hide the top-left title overlay pill. |
 | `jeep_color` | `string` | `"#4e5b31"` | Jeep exterior/interior body-paint hex color (Army OD Olive default) with custom color picker and 8 factory Jeep paint swatches (`OD Olive`, `Firecracker Red`, `High Velocity Yellow`, `Hydro Blue`, `Mojito! Green`, `Gobi Tan`, `Bright White`, `Anvil / Black`). |

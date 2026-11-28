@@ -1,6 +1,6 @@
 /*!
  * Endless Roadtrip (endless-roadtrip)
- * @version 1.0.0
+ * @version 1.0.1
  * @author neural-tinker
  * @license MIT
  * Copyright (c) 2026 neural-tinker
@@ -10,14 +10,14 @@
 const CARD_TAG = "endless-roadtrip";
 const EDITOR_TAG = `${CARD_TAG}-editor`;
 const CARD_TITLE = "Endless Roadtrip";
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.0.1";
 const CARD_DESCRIPTION =
   "Continuous first-person WebGL 2 POV Jeep roadtrip ambient screensaver with zero helpers.";
 const CARD_PREFIX = "roadtrip";
 const STORAGE_PREFIX = CARD_TAG.replace(/-/g, "_");
 const ASSET_BASE_URL = `/local/cards/${CARD_TAG}/assets`;
 const INLINE_ASSETS = Object.freeze({});
-const SAVE_DEBOUNCE_MS = 500;
+const USER_DATA_DEBOUNCE_MS = 500;
 const TARGET_FPS = 30;
 const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
 
@@ -41,6 +41,10 @@ const DEFAULT_CONFIG = Object.freeze({
   enable_hero_events: true,
   jeep_color: "#4e5b31",
 });
+
+const CONFIGURABLE_KEYS = Object.freeze(
+  Object.keys(DEFAULT_CONFIG).filter((key) => key !== "type" && key !== "card_id")
+);
 
 const JEEP_COLOR_PRESETS = Object.freeze([
   { label: "OD Olive (Army Default)", value: "#4e5b31" },
@@ -218,20 +222,64 @@ function getStorageKey(cardId) {
   return `${STORAGE_PREFIX}_${cardId || "default"}`;
 }
 
+function normalizeOverrideEnvelope(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+
+  if (raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides)) {
+    const cleanOverrides = {};
+    for (const key of CONFIGURABLE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(raw.overrides, key)) {
+        cleanOverrides[key] = raw.overrides[key];
+      }
+    }
+    if (Object.keys(cleanOverrides).length === 0) {
+      return null;
+    }
+    let cleanBase = null;
+    if (raw.base && typeof raw.base === "object" && !Array.isArray(raw.base)) {
+      cleanBase = {};
+      for (const key of CONFIGURABLE_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(raw.base, key)) {
+          cleanBase[key] = raw.base[key];
+        }
+      }
+    }
+    const updatedAt = Number.isFinite(raw.updated_at) ? Number(raw.updated_at) : 0;
+    return { overrides: cleanOverrides, base: cleanBase, updated_at: updatedAt };
+  }
+
+  const legacyOverrides = {};
+  for (const key of CONFIGURABLE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(raw, key)) {
+      legacyOverrides[key] = raw[key];
+    }
+  }
+  if (Object.keys(legacyOverrides).length === 0) {
+    return null;
+  }
+  return { overrides: legacyOverrides, base: null, updated_at: 0 };
+}
+
 function readLocalConfigOverride(cardId) {
   try {
     const raw = window.localStorage.getItem(getStorageKey(cardId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : null;
+    return normalizeOverrideEnvelope(JSON.parse(raw));
   } catch (_) {
     return null;
   }
 }
 
-function writeLocalConfigOverride(cardId, config) {
+function writeLocalConfigOverride(cardId, envelope) {
   try {
-    window.localStorage.setItem(getStorageKey(cardId), JSON.stringify(config));
+    const normalized = normalizeOverrideEnvelope(envelope);
+    if (!normalized) {
+      window.localStorage.removeItem(getStorageKey(cardId));
+      return;
+    }
+    window.localStorage.setItem(getStorageKey(cardId), JSON.stringify(normalized));
   } catch (_) {}
 }
 
@@ -239,6 +287,110 @@ function clearLocalConfigOverride(cardId) {
   try {
     window.localStorage.removeItem(getStorageKey(cardId));
   } catch (_) {}
+}
+
+async function readUserConfigOverride(hass, cardId) {
+  if (!hass || typeof hass.callWS !== "function") {
+    return null;
+  }
+  try {
+    const res = await hass.callWS({
+      type: "frontend/get_user_data",
+      key: getStorageKey(cardId),
+    });
+    return normalizeOverrideEnvelope(res?.value ?? null);
+  } catch (err) {
+    console.debug(
+      `[${CARD_TAG}] Per-user frontend/get_user_data unavailable:`,
+      err?.message || err
+    );
+    return null;
+  }
+}
+
+async function writeUserConfigOverride(hass, cardId, envelopeOrNull) {
+  if (!hass || typeof hass.callWS !== "function") {
+    return;
+  }
+  try {
+    const normalized = normalizeOverrideEnvelope(envelopeOrNull);
+    await hass.callWS({
+      type: "frontend/set_user_data",
+      key: getStorageKey(cardId),
+      value: normalized,
+    });
+  } catch (err) {
+    console.debug(
+      `[${CARD_TAG}] Per-user frontend/set_user_data unavailable, retaining localStorage override:`,
+      err?.message || err
+    );
+  }
+}
+
+function buildOverrideEnvelope(baseConfig, updatedConfig) {
+  const overrides = {};
+  const base = {};
+  for (const key of CONFIGURABLE_KEYS) {
+    const nextVal = updatedConfig[key] ?? DEFAULT_CONFIG[key];
+    const baseVal = baseConfig[key] ?? DEFAULT_CONFIG[key];
+    if (nextVal !== baseVal) {
+      overrides[key] = nextVal;
+      base[key] = baseVal;
+    }
+  }
+  if (Object.keys(overrides).length === 0) {
+    return null;
+  }
+  return {
+    overrides,
+    base,
+    updated_at: Date.now(),
+  };
+}
+
+function resolveEffectiveConfig(baseConfig, rawIncoming, envelope, skipOverrides = false) {
+  if (skipOverrides || !envelope || !envelope.overrides) {
+    return {
+      config: deepClone(baseConfig),
+      prunedEnvelope: envelope || null,
+      wasPruned: false,
+    };
+  }
+
+  const effective = deepClone(baseConfig);
+  const nextOverrides = {};
+  const nextBase = {};
+  let wasPruned = false;
+
+  for (const key of Object.keys(envelope.overrides)) {
+    if (!CONFIGURABLE_KEYS.includes(key)) continue;
+    const hasRecordedBase =
+      envelope.base && Object.prototype.hasOwnProperty.call(envelope.base, key);
+    const hasExplicitIncoming =
+      rawIncoming && Object.prototype.hasOwnProperty.call(rawIncoming, key);
+    if (hasRecordedBase && hasExplicitIncoming && rawIncoming[key] !== envelope.base[key]) {
+      wasPruned = true;
+      continue;
+    }
+    effective[key] = envelope.overrides[key];
+    nextOverrides[key] = envelope.overrides[key];
+    nextBase[key] = hasRecordedBase ? envelope.base[key] : baseConfig[key];
+  }
+
+  const prunedEnvelope =
+    Object.keys(nextOverrides).length > 0
+      ? {
+          overrides: nextOverrides,
+          base: nextBase,
+          updated_at: envelope.updated_at || 0,
+        }
+      : null;
+
+  return {
+    config: effective,
+    prunedEnvelope,
+    wasPruned,
+  };
 }
 
 function resolveAssetUrl(relativePath, hass = null) {
@@ -275,40 +427,6 @@ function resolveAssetUrl(relativePath, hass = null) {
     }
   } catch (_) {}
   return canonicalPath;
-}
-
-function replaceCardInLovelaceNode(node, matcher, replacement) {
-  if (!node || typeof node !== "object") return false;
-  if (Array.isArray(node.views)) {
-    for (const view of node.views) {
-      if (replaceCardInLovelaceNode(view, matcher, replacement)) return true;
-    }
-  }
-  if (Array.isArray(node.sections)) {
-    for (const section of node.sections) {
-      if (replaceCardInLovelaceNode(section, matcher, replacement)) return true;
-    }
-  }
-  for (const arrayKey of ["cards", "elements", "badges"]) {
-    if (Array.isArray(node[arrayKey])) {
-      for (let i = 0; i < node[arrayKey].length; i += 1) {
-        const child = node[arrayKey][i];
-        if (child && typeof child === "object" && matcher(child)) {
-          node[arrayKey][i] = deepClone(replacement);
-          return true;
-        }
-        if (replaceCardInLovelaceNode(child, matcher, replacement)) return true;
-      }
-    }
-  }
-  if (node.card && typeof node.card === "object") {
-    if (matcher(node.card)) {
-      node.card = deepClone(replacement);
-      return true;
-    }
-    if (replaceCardInLovelaceNode(node.card, matcher, replacement)) return true;
-  }
-  return false;
 }
 
 function parseHexRgb(hex, out, offset = 0) {
@@ -1002,7 +1120,9 @@ class EndlessRoadtripEditor extends HTMLElement {
   }
 
   _resetToDefaults() {
-    const preservedCardId = this._config?.card_id || generateUniqueCardId();
+    const isLiveDrawer = this.dataset.role === "live-editor";
+    const preservedCardId =
+      this._config?.card_id || (isLiveDrawer ? "default" : generateUniqueCardId());
     const resetConfig = {
       ...deepClone(DEFAULT_CONFIG),
       type: `custom:${CARD_TAG}`,
@@ -1014,12 +1134,21 @@ class EndlessRoadtripEditor extends HTMLElement {
   }
 
   _emitConfigChanged(updatedConfig) {
-    if (updatedConfig.card_id) {
-      clearLocalConfigOverride(updatedConfig.card_id);
+    const nextConfig = deepClone(updatedConfig);
+    const isLiveDrawer = this.dataset.role === "live-editor";
+    if (!isLiveDrawer) {
+      if (!nextConfig.card_id || nextConfig.card_id === "default") {
+        nextConfig.card_id = generateUniqueCardId();
+        this._config.card_id = nextConfig.card_id;
+      }
+      clearLocalConfigOverride("default");
+      clearLocalConfigOverride(nextConfig.card_id);
+      void writeUserConfigOverride(this._hass, "default", null);
+      void writeUserConfigOverride(this._hass, nextConfig.card_id, null);
     }
     this.dispatchEvent(
       new CustomEvent("config-changed", {
-        detail: { config: deepClone(updatedConfig) },
+        detail: { config: nextConfig },
         bubbles: true,
         composed: true,
       })
@@ -6571,6 +6700,8 @@ class EndlessRoadtripCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._config = deepClone(DEFAULT_CONFIG);
+    this._baseConfig = deepClone(DEFAULT_CONFIG);
+    this._rawIncomingConfig = {};
     this._hass = null;
     this._isPanel = false;
     this._pickerPreviewMode = false;
@@ -6578,7 +6709,11 @@ class EndlessRoadtripCard extends HTMLElement {
     this._domBuilt = false;
     this._rafId = null;
     this._resizeObserver = null;
-    this._saveDebounceTimer = null;
+    this._userDataDebounceTimer = null;
+    this._pendingUserDataCardId = null;
+    this._pendingUserDataEnvelope = undefined;
+    this._hydratedUserCardId = null;
+    this._localMutationSeq = 0;
     this._postLayoutTimer = null;
     this._boundWindowResize = () => this._handleViewportEnvironmentChange();
 
@@ -6616,16 +6751,40 @@ class EndlessRoadtripCard extends HTMLElement {
     }
 
     const clonedIncoming = deepClone(config);
-    const resolvedCardId = clonedIncoming.card_id || this._config?.card_id || "default";
-    const localOverride = readLocalConfigOverride(resolvedCardId) || {};
+    const resolvedCardId =
+      clonedIncoming.card_id || this._baseConfig?.card_id || this._config?.card_id || "default";
 
-    this._config = {
+    this._rawIncomingConfig = clonedIncoming;
+    this._baseConfig = {
       ...deepClone(DEFAULT_CONFIG),
       ...clonedIncoming,
-      ...localOverride,
       type: `custom:${CARD_TAG}`,
       card_id: resolvedCardId,
     };
+
+    if (this._hydratedUserCardId && this._hydratedUserCardId !== resolvedCardId) {
+      this._hydratedUserCardId = null;
+    }
+
+    const skipOverrides = this.isConnected && this._isInsideEditDialog();
+    const localEnvelope = skipOverrides ? null : readLocalConfigOverride(resolvedCardId);
+    const { config: effectiveConfig, prunedEnvelope, wasPruned } = resolveEffectiveConfig(
+      this._baseConfig,
+      clonedIncoming,
+      localEnvelope,
+      skipOverrides
+    );
+
+    if (!skipOverrides && wasPruned) {
+      if (prunedEnvelope) {
+        writeLocalConfigOverride(resolvedCardId, prunedEnvelope);
+      } else {
+        clearLocalConfigOverride(resolvedCardId);
+      }
+      void writeUserConfigOverride(this._hass, resolvedCardId, prunedEnvelope);
+    }
+
+    this._config = effectiveConfig;
 
     if (!this._domBuilt) {
       this._buildShadowDOM();
@@ -6641,6 +6800,9 @@ class EndlessRoadtripCard extends HTMLElement {
       } else {
         this._initRendererIfNeeded();
         this._applyConfigToView();
+        if (!skipOverrides) {
+          void this._hydrateUserConfigOverride();
+        }
       }
     }
 
@@ -6658,6 +6820,9 @@ class EndlessRoadtripCard extends HTMLElement {
     }
     if (!this.isConnected || this._pickerPreviewMode) {
       return;
+    }
+    if (!this._isInsideEditDialog()) {
+      void this._hydrateUserConfigOverride();
     }
     if (this._domBuilt && String(this._isFullHeightActive()) !== this.dataset.fullscreen) {
       this._handleViewportEnvironmentChange();
@@ -6694,10 +6859,19 @@ class EndlessRoadtripCard extends HTMLElement {
       return;
     }
 
+    const inEditDialog = this._isInsideEditDialog();
+    if (inEditDialog) {
+      this._config = deepClone(this._baseConfig);
+    }
+
     this._setupResizeObserver();
     this._initRendererIfNeeded();
     this._applyConfigToView();
     this._startAnimationLoop();
+
+    if (!inEditDialog) {
+      void this._hydrateUserConfigOverride();
+    }
 
     if (typeof window !== "undefined") {
       window.addEventListener("resize", this._boundWindowResize, { passive: true });
@@ -6724,9 +6898,16 @@ class EndlessRoadtripCard extends HTMLElement {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
     }
-    if (this._saveDebounceTimer) {
-      clearTimeout(this._saveDebounceTimer);
-      this._saveDebounceTimer = null;
+    if (this._userDataDebounceTimer) {
+      clearTimeout(this._userDataDebounceTimer);
+      this._userDataDebounceTimer = null;
+      if (this._pendingUserDataCardId !== null && this._pendingUserDataEnvelope !== undefined) {
+        const flushCardId = this._pendingUserDataCardId;
+        const flushEnvelope = this._pendingUserDataEnvelope;
+        this._pendingUserDataCardId = null;
+        this._pendingUserDataEnvelope = undefined;
+        void writeUserConfigOverride(this._hass, flushCardId, flushEnvelope);
+      }
     }
   }
 
@@ -7246,15 +7427,16 @@ class EndlessRoadtripCard extends HTMLElement {
     gearBtn.dataset.active = String(this._drawerOpen);
   }
 
-  /* ---------------- Dual-Mode Persistence (Live Gear Drawer) --------------- */
+  /* ----------- Card-Owned Persistence (Live Settings Gear Drawer) ---------- */
 
   _handleLiveEditorConfigChanged(event) {
     event.stopPropagation();
     const updated = event.detail?.config;
     if (!updated || typeof updated !== "object") return;
 
+    this._localMutationSeq += 1;
     const cardId =
-      updated.card_id || this._config?.card_id || EndlessRoadtripCard.generateCardId();
+      this._baseConfig?.card_id || this._config?.card_id || updated.card_id || "default";
 
     this._config = {
       ...deepClone(DEFAULT_CONFIG),
@@ -7264,98 +7446,85 @@ class EndlessRoadtripCard extends HTMLElement {
     };
     this._applyConfigToView();
 
-    writeLocalConfigOverride(cardId, this._config);
-
-    if (this._saveDebounceTimer) {
-      clearTimeout(this._saveDebounceTimer);
+    const envelope = buildOverrideEnvelope(this._baseConfig, this._config);
+    if (envelope) {
+      writeLocalConfigOverride(cardId, envelope);
+    } else {
+      clearLocalConfigOverride(cardId);
     }
-    this._saveDebounceTimer = setTimeout(() => {
-      this._saveDebounceTimer = null;
-      this._persistConfigToLovelace();
-    }, SAVE_DEBOUNCE_MS);
+
+    this._pendingUserDataCardId = cardId;
+    this._pendingUserDataEnvelope = envelope;
+    if (this._userDataDebounceTimer) {
+      clearTimeout(this._userDataDebounceTimer);
+    }
+    this._userDataDebounceTimer = setTimeout(() => {
+      this._userDataDebounceTimer = null;
+      const syncCardId = this._pendingUserDataCardId ?? cardId;
+      const syncEnvelope =
+        this._pendingUserDataEnvelope !== undefined ? this._pendingUserDataEnvelope : envelope;
+      this._pendingUserDataCardId = null;
+      this._pendingUserDataEnvelope = undefined;
+      void writeUserConfigOverride(this._hass, syncCardId, syncEnvelope);
+    }, USER_DATA_DEBOUNCE_MS);
   }
 
-  _resolveDashboardUrlPath() {
-    let node = this;
-    while (node) {
-      if (typeof node.lovelacePath === "string" && node.lovelacePath.length > 0) {
-        return node.lovelacePath === "lovelace" ? null : node.lovelacePath;
-      }
-      if (node.lovelace && typeof node.lovelace.urlPath === "string") {
-        return node.lovelace.urlPath === "lovelace" ? null : node.lovelace.urlPath;
-      }
-      const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
-      if (node.parentElement) {
-        node = node.parentElement;
-      } else if (root && root !== document && root.host) {
-        node = root.host;
-      } else {
-        node = null;
-      }
-    }
-
-    const segments = (window.location?.pathname || "").split("/").filter(Boolean);
+  async _hydrateUserConfigOverride() {
     if (
-      segments.length === 0 ||
-      segments[0] === "lovelace" ||
-      segments[0].endsWith(".html")
+      !this.isConnected ||
+      this._pickerPreviewMode ||
+      this._isInsideEditDialog() ||
+      !this._hass ||
+      typeof this._hass.callWS !== "function"
     ) {
-      return null;
-    }
-    return segments[0];
-  }
-
-  async _persistConfigToLovelace() {
-    if (!this._hass || typeof this._hass.callWS !== "function") {
       return;
     }
 
-    const previousCardId = this._config.card_id || "default";
-    const urlPath = this._resolveDashboardUrlPath();
+    const cardId = this._baseConfig?.card_id || this._config?.card_id || "default";
+    if (this._hydratedUserCardId === cardId) {
+      return;
+    }
+    this._hydratedUserCardId = cardId;
+    const seqAtStart = this._localMutationSeq;
 
-    try {
-      const currentTree = await this._hass.callWS({
-        type: "lovelace/config",
-        url_path: urlPath,
-      });
+    const remoteEnvelope = await readUserConfigOverride(this._hass, cardId);
+    if (
+      !remoteEnvelope ||
+      !this.isConnected ||
+      this._pickerPreviewMode ||
+      this._isInsideEditDialog() ||
+      seqAtStart !== this._localMutationSeq ||
+      (this._baseConfig?.card_id || this._config?.card_id || "default") !== cardId
+    ) {
+      return;
+    }
 
-      const updatedTree = deepClone(currentTree);
-      const persistedConfig = deepClone(this._config);
+    const localEnvelope = readLocalConfigOverride(cardId);
+    const localTs = localEnvelope?.updated_at || 0;
+    const remoteTs = remoteEnvelope.updated_at || 0;
+    if (localEnvelope && localTs > remoteTs) {
+      return;
+    }
 
-      if (!persistedConfig.card_id || persistedConfig.card_id === "default") {
-        persistedConfig.card_id = EndlessRoadtripCard.generateCardId();
-      }
+    const { config: nextConfig, prunedEnvelope } = resolveEffectiveConfig(
+      this._baseConfig,
+      this._rawIncomingConfig,
+      remoteEnvelope,
+      false
+    );
 
-      let matched = replaceCardInLovelaceNode(
-        updatedTree,
-        (node) => node.card_id && node.card_id === this._config.card_id,
-        persistedConfig
-      );
+    if (prunedEnvelope) {
+      writeLocalConfigOverride(cardId, prunedEnvelope);
+    } else {
+      clearLocalConfigOverride(cardId);
+    }
 
-      if (!matched) {
-        matched = replaceCardInLovelaceNode(
-          updatedTree,
-          (node) => node.type === `custom:${CARD_TAG}` && !node.card_id,
-          persistedConfig
-        );
-      }
+    this._config = nextConfig;
+    this._applyConfigToView();
 
-      if (!matched) return;
-
-      await this._hass.callWS({
-        type: "lovelace/config/save",
-        url_path: urlPath,
-        config: updatedTree,
-      });
-
-      this._config = persistedConfig;
-      clearLocalConfigOverride(previousCardId);
-      clearLocalConfigOverride(persistedConfig.card_id);
-    } catch (err) {
-      console.debug(
-        `[${CARD_TAG}] Lovelace WS save unavailable, retaining localStorage override:`,
-        err?.message || err
-      );
+    const liveEditor = this.shadowRoot?.querySelector('[data-role="live-editor"]');
+    if (liveEditor && typeof liveEditor.setConfig === "function") {
+      liveEditor.setConfig(this._config);
     }
   }
 
@@ -7549,7 +7718,7 @@ if (typeof window !== "undefined") {
   if (!window.__forgeHaLoggedCards.has("endless-roadtrip")) {
     window.__forgeHaLoggedCards.add("endless-roadtrip");
     console.info(
-      `%c ${"Endless Roadtrip"} %c v1.0.0 `,
+      `%c ${"Endless Roadtrip"} %c v1.0.1 `,
       "background:#0ea5e9;color:#082f49;font-weight:700;padding:2px 6px;border-radius:4px 0 0 4px;",
       "background:#1e293b;color:#f8fafc;font-weight:600;padding:2px 6px;border-radius:0 4px 4px 0;"
     );

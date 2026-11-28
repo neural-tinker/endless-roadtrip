@@ -4,6 +4,17 @@ All notable changes to **Endless Roadtrip** (`endless-roadtrip`) are documented 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-11-28
+
+### Changed
+- Migrated Live Settings Gear drawer overrides to safe card-owned persistence (`localStorage` + per-user `frontend/set_user_data`) with `0` `lovelace/config/save` dashboard rewrites, while keeping shared card defaults on native Home Assistant `config-changed` in `<endless-roadtrip-editor>`.
+- Aligned `<ha-card>` chrome, `.settings-drawer`, `<endless-roadtrip-editor>`, and `.picker-badge` with native Home Assistant theme CSS custom properties across light and dark modes.
+- Refined `2022+` Jeep Wrangler JL cockpit geometry with curved upper windshield corner radii, body-colored inner windshield surround, bulky rounded-corner door-mounted JL side mirror on a twin-ribbed off-road arm, and centered `KMH`/`MPH` OLED speedometer (removing the fast-ticking digital clock).
+- Added uniform random starting locale selection across all 6 biomes in `auto` mode and compressed `20:00–05:35` deep nights to `~40s` via driver look-around/blink vignettes starting around `20:00` in-sim time.
+
+### Fixed
+- Retained full passing speed throughout multi-lane overtakes until the return-lane merge completes, eliminating premature mid-pass deceleration.
+
 ## [1.0.0] - 2026-11-28
 
 ### Added
