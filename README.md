@@ -1,6 +1,6 @@
 # Endless Roadtrip
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Pending%20Approval%20(Custom%20Repo)-f59e0b.svg?style=flat-square)](https://www.hacs.xyz/)
+[![HACS Default](https://img.shields.io/badge/HACS-Default-41BDF5.svg?style=flat-square)](https://www.hacs.xyz/)
 [![Zero Helpers](https://img.shields.io/badge/Home%20Assistant-Zero%20Helpers-18BCF2.svg?style=flat-square)](https://www.home-assistant.io/)
 [![Version](https://img.shields.io/badge/version-v1.0.1-10b981.svg?style=flat-square)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
@@ -58,22 +58,19 @@ Automatic edge-to-edge full-viewport scaling in Home Assistant Panel views and G
 
 ## Installation
 
-### Option 1: Manual Installation
+### Option 1: HACS / Home Assistant Marketplace (Recommended)
+
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=neural-tinker&repository=endless-roadtrip&category=plugin)
+
+1. Open **HACS** (or **Settings → Marketplace** on Home Assistant `2026.11+`).
+2. Search for **Endless Roadtrip**, click **Download**, and reload your browser. HACS registers `/local/community/endless-roadtrip/endless-roadtrip.js` automatically.
+
+### Option 2: Manual Installation
 
 1. Download `endless-roadtrip.js` from the [latest release](https://github.com/neural-tinker/endless-roadtrip/releases/latest) and copy it to `<config>/www/community/endless-roadtrip/endless-roadtrip.js`.
 2. In Home Assistant, go to **Settings → Dashboards → ⋮ (top right) → Resources** and add:
    - **URL:** `/local/community/endless-roadtrip/endless-roadtrip.js?v=1.0.1`
    - **Resource type:** `JavaScript Module`
-
-### Option 2: HACS / Home Assistant Marketplace — Custom Repository *(Pending Default Catalog Approval)*
-
-> **Note:** Built-in catalog search in HACS / Home Assistant Marketplace is currently **pending [`hacs/default`](https://github.com/hacs/default) review**. Until merged into the default catalog, add this repository as a Custom Repository:
-
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=neural-tinker&repository=endless-roadtrip&category=plugin)
-
-1. Open **HACS** (or **Settings → Marketplace** on Home Assistant `2026.11+`).
-2. Open **⋮ (top right) → Custom repositories**, paste `https://github.com/neural-tinker/endless-roadtrip`, select type **Dashboard** (*Plugin*), and click **Add**.
-3. Select **Endless Roadtrip**, click **Download**, and reload your browser. HACS registers `/local/community/endless-roadtrip/endless-roadtrip.js` automatically.
 
 ---
 
