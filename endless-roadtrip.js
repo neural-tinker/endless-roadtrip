@@ -1,6 +1,6 @@
 /*!
  * Endless Roadtrip (endless-roadtrip)
- * @version 1.0.1
+ * @version 1.0.2
  * @author neural-tinker
  * @license MIT
  * Copyright (c) 2026 neural-tinker
@@ -10,22 +10,25 @@
 const CARD_TAG = "endless-roadtrip";
 const EDITOR_TAG = `${CARD_TAG}-editor`;
 const CARD_TITLE = "Endless Roadtrip";
-const CARD_VERSION = "1.0.1";
+const CARD_VERSION = "1.0.2";
 const CARD_DESCRIPTION =
-  "Continuous first-person WebGL 2 POV Jeep roadtrip ambient screensaver with zero helpers.";
+  "Continuous first-person WebGL 2 POV Jeep roadtrip ambient screensaver with periodic off-road trail excursions and zero helpers.";
 const CARD_PREFIX = "roadtrip";
 const STORAGE_PREFIX = CARD_TAG.replace(/-/g, "_");
 const ASSET_BASE_URL = `/local/cards/${CARD_TAG}/assets`;
 const INLINE_ASSETS = Object.freeze({});
-const USER_DATA_DEBOUNCE_MS = 500;
+const SAVE_DEBOUNCE_MS = 400;
 const TARGET_FPS = 30;
 const FRAME_INTERVAL_MS = 1000 / TARGET_FPS;
 
 const DEFAULT_CONFIG = Object.freeze({
   type: `custom:${CARD_TAG}`,
   card_id: null,
+  admin_lock: true,
   title: "Endless Roadtrip",
   show_header: false,
+  haptics: true,
+  jeep_color: "#4e5b31",
   height_mode: "auto",
   card_height: 440,
   dpr_cap: 1.25,
@@ -39,12 +42,9 @@ const DEFAULT_CONFIG = Object.freeze({
   camera_sway: 1.0,
   enable_look_around: true,
   enable_hero_events: true,
-  jeep_color: "#4e5b31",
+  enable_offroad: true,
+  offroad_interval: 5,
 });
-
-const CONFIGURABLE_KEYS = Object.freeze(
-  Object.keys(DEFAULT_CONFIG).filter((key) => key !== "type" && key !== "card_id")
-);
 
 const JEEP_COLOR_PRESETS = Object.freeze([
   { label: "OD Olive (Army Default)", value: "#4e5b31" },
@@ -67,6 +67,11 @@ const EDITOR_SCHEMA = Object.freeze([
   {
     key: "show_header",
     label: "Show Title Overlay",
+    type: "boolean",
+  },
+  {
+    key: "haptics",
+    label: "Haptic Feedback",
     type: "boolean",
   },
   {
@@ -141,7 +146,7 @@ const EDITOR_SCHEMA = Object.freeze([
     label: "Time of Day",
     type: "select",
     options: [
-      { value: "cycle", label: "Auto Cycle (~14.8m Day / ~1m Fast Night)" },
+      { value: "cycle", label: "Auto Cycle (~14.4m Day / ~40s Fast Night)" },
       { value: "ha_sun", label: "Sync with Home Assistant sun.sun" },
       { value: "dawn", label: "Dawn" },
       { value: "morning", label: "Morning" },
@@ -167,8 +172,9 @@ const EDITOR_SCHEMA = Object.freeze([
   {
     key: "weather_entity",
     label: "Optional Weather Entity (for HA Sync)",
-    type: "text",
-    placeholder: "weather.home (optional)",
+    type: "entity",
+    domain: "weather",
+    placeholder: "— None (Auto Weather) —",
   },
   {
     key: "traffic_density",
@@ -198,10 +204,33 @@ const EDITOR_SCHEMA = Object.freeze([
     label: "Hero Script Events (Police, Planes, Wildlife, Puddles)",
     type: "boolean",
   },
+  {
+    key: "enable_offroad",
+    label: "Off-Road Trail Excursions",
+    type: "boolean",
+  },
+  {
+    key: "offroad_interval",
+    label: "Off-Road Interval (Real Time)",
+    type: "range",
+    min: 1,
+    max: 15,
+    step: 1,
+    unit: " min",
+  },
 ]);
 
+const USER_SPECIFIC_KEYS = Object.freeze(
+  new Set(
+    EDITOR_SCHEMA.filter((field) => field && field.scope === "user" && field.key).map(
+      (field) => field.key
+    )
+  )
+);
+const HAS_USER_SPECIFIC_SETTINGS = USER_SPECIFIC_KEYS.size > 0;
+
 /* -------------------------------------------------------------------------- */
-/* Configuration, Storage & Cast-Safe Asset Helpers                           */
+/* Configuration, Storage, Haptics & Cast-Safe Asset Helpers                  */
 /* -------------------------------------------------------------------------- */
 
 function deepClone(value) {
@@ -222,65 +251,82 @@ function getStorageKey(cardId) {
   return `${STORAGE_PREFIX}_${cardId || "default"}`;
 }
 
-function normalizeOverrideEnvelope(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return null;
-  }
-
-  if (raw.overrides && typeof raw.overrides === "object" && !Array.isArray(raw.overrides)) {
-    const cleanOverrides = {};
-    for (const key of CONFIGURABLE_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(raw.overrides, key)) {
-        cleanOverrides[key] = raw.overrides[key];
-      }
-    }
-    if (Object.keys(cleanOverrides).length === 0) {
-      return null;
-    }
-    let cleanBase = null;
-    if (raw.base && typeof raw.base === "object" && !Array.isArray(raw.base)) {
-      cleanBase = {};
-      for (const key of CONFIGURABLE_KEYS) {
-        if (Object.prototype.hasOwnProperty.call(raw.base, key)) {
-          cleanBase[key] = raw.base[key];
-        }
-      }
-    }
-    const updatedAt = Number.isFinite(raw.updated_at) ? Number(raw.updated_at) : 0;
-    return { overrides: cleanOverrides, base: cleanBase, updated_at: updatedAt };
-  }
-
-  const legacyOverrides = {};
-  for (const key of CONFIGURABLE_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(raw, key)) {
-      legacyOverrides[key] = raw[key];
-    }
-  }
-  if (Object.keys(legacyOverrides).length === 0) {
-    return null;
-  }
-  return { overrides: legacyOverrides, base: null, updated_at: 0 };
+function getAdminLockStorageKey(cardId) {
+  return `${STORAGE_PREFIX}_lock_${cardId || "default"}`;
 }
 
-function readLocalConfigOverride(cardId) {
+function computeConfigSignature(config) {
+  if (!config || typeof config !== "object") return "";
+  const normalized = {
+    ...deepClone(DEFAULT_CONFIG),
+    ...deepClone(config),
+    type: `custom:${CARD_TAG}`,
+    card_id: config.card_id || "default",
+  };
+  const sorted = {};
+  for (const key of Object.keys(normalized).sort()) {
+    sorted[key] = normalized[key];
+  }
+  return JSON.stringify(sorted);
+}
+
+function parseOverrideEnvelope(rawEntry, expectedBaseSig = null) {
+  if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return null;
+  if (rawEntry.config && typeof rawEntry.config === "object" && !Array.isArray(rawEntry.config)) {
+    if (
+      expectedBaseSig &&
+      typeof rawEntry.base_sig === "string" &&
+      rawEntry.base_sig.length > 0 &&
+      rawEntry.base_sig !== expectedBaseSig
+    ) {
+      return null;
+    }
+    return {
+      base_sig: typeof rawEntry.base_sig === "string" ? rawEntry.base_sig : "",
+      updated_at: Number(rawEntry.updated_at) || 0,
+      config: deepClone(rawEntry.config),
+    };
+  }
+  if (rawEntry.overrides && typeof rawEntry.overrides === "object" && !Array.isArray(rawEntry.overrides)) {
+    return {
+      base_sig: "",
+      updated_at: Number(rawEntry.updated_at) || 0,
+      config: deepClone(rawEntry.overrides),
+    };
+  }
+  return {
+    base_sig: "",
+    updated_at: 0,
+    config: deepClone(rawEntry),
+  };
+}
+
+function readLocalConfigOverride(cardId, expectedBaseSig = null) {
   try {
-    const raw = window.localStorage.getItem(getStorageKey(cardId));
+    const key = getStorageKey(cardId);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return null;
-    return normalizeOverrideEnvelope(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    const envelope = parseOverrideEnvelope(parsed, expectedBaseSig);
+    if (!envelope && parsed && typeof parsed === "object" && parsed.base_sig) {
+      window.localStorage.removeItem(key);
+    }
+    return envelope;
   } catch (_) {
     return null;
   }
 }
 
-function writeLocalConfigOverride(cardId, envelope) {
+function writeLocalConfigOverride(cardId, config, baseSig = "", updatedAt = Date.now()) {
+  const envelope = {
+    base_sig: baseSig || "",
+    updated_at: Number(updatedAt) || Date.now(),
+    config: deepClone(config),
+  };
   try {
-    const normalized = normalizeOverrideEnvelope(envelope);
-    if (!normalized) {
-      window.localStorage.removeItem(getStorageKey(cardId));
-      return;
-    }
-    window.localStorage.setItem(getStorageKey(cardId), JSON.stringify(normalized));
+    window.localStorage.setItem(getStorageKey(cardId), JSON.stringify(envelope));
   } catch (_) {}
+  return envelope;
 }
 
 function clearLocalConfigOverride(cardId) {
@@ -289,108 +335,101 @@ function clearLocalConfigOverride(cardId) {
   } catch (_) {}
 }
 
-async function readUserConfigOverride(hass, cardId) {
-  if (!hass || typeof hass.callWS !== "function") {
-    return null;
-  }
+function readLocalAdminLockOverride(cardId, expectedBaseSig = null) {
   try {
-    const res = await hass.callWS({
-      type: "frontend/get_user_data",
-      key: getStorageKey(cardId),
-    });
-    return normalizeOverrideEnvelope(res?.value ?? null);
-  } catch (err) {
-    console.debug(
-      `[${CARD_TAG}] Per-user frontend/get_user_data unavailable:`,
-      err?.message || err
-    );
-    return null;
-  }
-}
-
-async function writeUserConfigOverride(hass, cardId, envelopeOrNull) {
-  if (!hass || typeof hass.callWS !== "function") {
-    return;
-  }
-  try {
-    const normalized = normalizeOverrideEnvelope(envelopeOrNull);
-    await hass.callWS({
-      type: "frontend/set_user_data",
-      key: getStorageKey(cardId),
-      value: normalized,
-    });
-  } catch (err) {
-    console.debug(
-      `[${CARD_TAG}] Per-user frontend/set_user_data unavailable, retaining localStorage override:`,
-      err?.message || err
-    );
-  }
-}
-
-function buildOverrideEnvelope(baseConfig, updatedConfig) {
-  const overrides = {};
-  const base = {};
-  for (const key of CONFIGURABLE_KEYS) {
-    const nextVal = updatedConfig[key] ?? DEFAULT_CONFIG[key];
-    const baseVal = baseConfig[key] ?? DEFAULT_CONFIG[key];
-    if (nextVal !== baseVal) {
-      overrides[key] = nextVal;
-      base[key] = baseVal;
+    const key = getAdminLockStorageKey(cardId);
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.admin_lock !== "boolean") {
+      return null;
     }
-  }
-  if (Object.keys(overrides).length === 0) {
-    return null;
-  }
-  return {
-    overrides,
-    base,
-    updated_at: Date.now(),
-  };
-}
-
-function resolveEffectiveConfig(baseConfig, rawIncoming, envelope, skipOverrides = false) {
-  if (skipOverrides || !envelope || !envelope.overrides) {
+    if (
+      expectedBaseSig &&
+      typeof parsed.base_sig === "string" &&
+      parsed.base_sig.length > 0 &&
+      parsed.base_sig !== expectedBaseSig
+    ) {
+      window.localStorage.removeItem(key);
+      return null;
+    }
     return {
-      config: deepClone(baseConfig),
-      prunedEnvelope: envelope || null,
-      wasPruned: false,
+      base_sig: typeof parsed.base_sig === "string" ? parsed.base_sig : "",
+      updated_at: Number(parsed.updated_at) || 0,
+      admin_lock: Boolean(parsed.admin_lock),
     };
+  } catch (_) {
+    return null;
   }
+}
 
-  const effective = deepClone(baseConfig);
-  const nextOverrides = {};
-  const nextBase = {};
-  let wasPruned = false;
-
-  for (const key of Object.keys(envelope.overrides)) {
-    if (!CONFIGURABLE_KEYS.includes(key)) continue;
-    const hasRecordedBase =
-      envelope.base && Object.prototype.hasOwnProperty.call(envelope.base, key);
-    const hasExplicitIncoming =
-      rawIncoming && Object.prototype.hasOwnProperty.call(rawIncoming, key);
-    if (hasRecordedBase && hasExplicitIncoming && rawIncoming[key] !== envelope.base[key]) {
-      wasPruned = true;
-      continue;
-    }
-    effective[key] = envelope.overrides[key];
-    nextOverrides[key] = envelope.overrides[key];
-    nextBase[key] = hasRecordedBase ? envelope.base[key] : baseConfig[key];
-  }
-
-  const prunedEnvelope =
-    Object.keys(nextOverrides).length > 0
-      ? {
-          overrides: nextOverrides,
-          base: nextBase,
-          updated_at: envelope.updated_at || 0,
-        }
-      : null;
-
-  return {
-    config: effective,
-    prunedEnvelope,
-    wasPruned,
+function writeLocalAdminLockOverride(cardId, adminLock, baseSig = "", updatedAt = Date.now()) {
+  const envelope = {
+    base_sig: baseSig || "",
+    updated_at: Number(updatedAt) || Date.now(),
+    admin_lock: Boolean(adminLock),
   };
+  try {
+    window.localStorage.setItem(getAdminLockStorageKey(cardId), JSON.stringify(envelope));
+  } catch (_) {}
+  return envelope;
+}
+
+function clearLocalAdminLockOverride(cardId) {
+  try {
+    window.localStorage.removeItem(getAdminLockStorageKey(cardId));
+  } catch (_) {}
+}
+
+function sanitizeOverrideForCaller(candidateConfig, isLocked, isAdmin) {
+  if (!candidateConfig || typeof candidateConfig !== "object") return {};
+  if (isAdmin || !isLocked) {
+    return deepClone(candidateConfig);
+  }
+  const filtered = {};
+  for (const key of USER_SPECIFIC_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(candidateConfig, key)) {
+      filtered[key] = deepClone(candidateConfig[key]);
+    }
+  }
+  return filtered;
+}
+
+function clearUserConfigOverride(hass, cardId) {
+  clearLocalConfigOverride(cardId);
+  clearLocalAdminLockOverride(cardId);
+  if (hass && typeof hass.callWS === "function") {
+    Promise.resolve(
+      hass.callWS({
+        type: "frontend/set_user_data",
+        key: getStorageKey(cardId),
+        value: null,
+      })
+    ).catch(() => {});
+  }
+}
+
+const VALID_HAPTIC_TYPES = Object.freeze(
+  new Set(["light", "medium", "heavy", "selection", "success", "warning", "failure"])
+);
+const HAPTIC_SELECTION_THROTTLE_MS = 50;
+
+function isHapticTargetDisabled(el) {
+  if (!el || typeof el !== "object") return true;
+  if (el.disabled === true) return true;
+  if (typeof el.matches === "function" && el.matches(":disabled")) return true;
+  if (typeof el.getAttribute === "function" && el.getAttribute("aria-disabled") === "true") {
+    return true;
+  }
+  if (typeof el.closest === "function" && el.closest("[disabled], [aria-disabled='true']")) {
+    return true;
+  }
+  return false;
+}
+
+function dispatchCompanionHaptic(type = "light") {
+  if (typeof window === "undefined" || !VALID_HAPTIC_TYPES.has(type)) return;
+  window.dispatchEvent(new CustomEvent("haptic", { detail: type }));
 }
 
 function resolveAssetUrl(relativePath, hass = null) {
@@ -444,11 +483,18 @@ function parseHexRgb(hex, out, offset = 0) {
   out[offset + 2] = (n & 255) / 255;
 }
 
+function normalizeHexColor(val, fallback = DEFAULT_CONFIG.jeep_color) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (/^#[0-9a-f]{6}$/i.test(s)) return s.toLowerCase();
+  if (/^[0-9a-f]{6}$/i.test(s)) return `#${s.toLowerCase()}`;
+  return fallback;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Procedural Math, Noise, Matrices & Mesh Builder (abyssal-garden style)     */
 /* -------------------------------------------------------------------------- */
 
-const { sin, cos, sqrt, min, max, abs, floor, PI, pow, atan2, hypot, exp } = Math;
+const { sin, cos, sqrt, min, max, abs, floor, ceil, PI, pow, atan2, hypot, exp } = Math;
 const TAU = PI * 2;
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 const sat = (x) => (x < 0 ? 0 : x > 1 ? 1 : x);
@@ -737,22 +783,235 @@ class ProcMesh {
 /* Shared Visual Settings Editor (`<endless-roadtrip-editor>`)                */
 /* -------------------------------------------------------------------------- */
 
+const EDITOR_HAS_HA_PICKERS = EDITOR_SCHEMA.some(
+  (field) => field.type === "entity" || field.type === "icon"
+);
+const MEMOIZED_HA_SELECTORS = new Map();
+let haSelectorWarmPromise = null;
+
+function getMemoizedHaSelector(field) {
+  const domainKey = Array.isArray(field.domain)
+    ? field.domain.map((d) => String(d).toLowerCase()).join(",")
+    : String(field.domain || "*").toLowerCase();
+  const cacheKey =
+    field.type === "entity"
+      ? `entity:${domainKey}`
+      : `icon:${field.placeholder || "mdi:weather-partly-cloudy"}`;
+  let cached = MEMOIZED_HA_SELECTORS.get(cacheKey);
+  if (!cached) {
+    if (field.type === "entity") {
+      const entitySpec = field.domain
+        ? Object.freeze({
+            domain: Array.isArray(field.domain)
+              ? Object.freeze(field.domain.map((d) => String(d).toLowerCase()))
+              : String(field.domain).toLowerCase(),
+          })
+        : Object.freeze({});
+      cached = Object.freeze({ entity: entitySpec });
+    } else {
+      cached = Object.freeze({
+        icon: Object.freeze({
+          placeholder: field.placeholder || "mdi:weather-partly-cloudy",
+        }),
+      });
+    }
+    MEMOIZED_HA_SELECTORS.set(cacheKey, cached);
+  }
+  return cached;
+}
+
+function ensureHaSelectorLoaded() {
+  if (typeof customElements === "undefined" || typeof window === "undefined") {
+    return Promise.resolve(false);
+  }
+  if (customElements.get("ha-selector")) {
+    return Promise.resolve(true);
+  }
+  if (haSelectorWarmPromise) {
+    return haSelectorWarmPromise;
+  }
+  haSelectorWarmPromise = (async () => {
+    try {
+      if (typeof window.loadCardHelpers === "function") {
+        const helpers = await window.loadCardHelpers();
+        if (helpers && typeof helpers.createCardElement === "function") {
+          const coreCard = await helpers.createCardElement({ type: "entities", entities: [] });
+          await coreCard?.constructor?.getConfigElement?.();
+        }
+      }
+    } catch (_err) {
+      // Offline / non-HA environment; fall back cleanly if ha-selector never defines
+    }
+    if (customElements.get("ha-selector")) {
+      return true;
+    }
+    if (typeof customElements.whenDefined === "function") {
+      const defined = await Promise.race([
+        customElements.whenDefined("ha-selector").then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 1800)),
+      ]);
+      if (defined) {
+        return true;
+      }
+    }
+    haSelectorWarmPromise = null;
+    return Boolean(customElements.get("ha-selector"));
+  })();
+  return haSelectorWarmPromise;
+}
+
 class EndlessRoadtripEditor extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
     this._config = deepClone(DEFAULT_CONFIG);
     this._hass = null;
+    this._lovelace = null;
     this._rendered = false;
+    this._hapticsBound = false;
+    this._lastSelectionHaptic = 0;
+    this._waitingForHaSelectorDef = false;
+  }
+
+  connectedCallback() {
+    if (this._rendered) {
+      this._syncAdminLockVisibility();
+      this._syncHaPickers();
+    }
+    if (EDITOR_HAS_HA_PICKERS && typeof customElements !== "undefined") {
+      if (!customElements.get("ha-selector")) {
+        ensureHaSelectorLoaded().then((loaded) => {
+          if (loaded && this.isConnected && this._rendered) {
+            this._syncHaPickers();
+          }
+        });
+        if (!this._waitingForHaSelectorDef && typeof customElements.whenDefined === "function") {
+          this._waitingForHaSelectorDef = true;
+          customElements.whenDefined("ha-selector").then(() => {
+            if (this.isConnected && this._rendered) {
+              this._syncHaPickers();
+            }
+          });
+        }
+      }
+    }
+  }
+
+  disconnectedCallback() {
+    if (!this.shadowRoot) return;
+    for (const slotEl of this.shadowRoot.querySelectorAll("[data-picker-slot-for]")) {
+      if (slotEl._forgeFlushTimer) {
+        clearTimeout(slotEl._forgeFlushTimer);
+        slotEl._forgeFlushTimer = null;
+      }
+      const sel = slotEl.querySelector("ha-selector");
+      if (sel) {
+        sel.remove();
+        delete slotEl.dataset.pickerMode;
+        delete slotEl.dataset.domainSig;
+        delete slotEl.dataset.pendingHassSync;
+      }
+    }
+  }
+
+  _isInsideHomeAssistantContext() {
+    if (!this.isConnected) return false;
+    let node = this;
+    let hops = 0;
+    while (node && hops < 40) {
+      if (node.tagName === "HOME-ASSISTANT") return true;
+      if (node.parentElement) {
+        node = node.parentElement;
+      } else {
+        const root = node.getRootNode?.();
+        node = root && root.host ? root.host : null;
+      }
+      hops += 1;
+    }
+    return false;
+  }
+
+  _canMountHaSelector() {
+    if (typeof customElements === "undefined" || !this.isConnected) {
+      return false;
+    }
+    const SelectorCtor = customElements.get("ha-selector");
+    if (!SelectorCtor) {
+      return false;
+    }
+    if (SelectorCtor.isForgeSandboxShim === true) {
+      return true;
+    }
+    return typeof this._hass?.localize === "function" && this._isInsideHomeAssistantContext();
+  }
+
+  _initHaptics() {
+    if (this._hapticsBound || !this.shadowRoot) return;
+    this._hapticsBound = true;
+    this.shadowRoot.addEventListener(
+      "click",
+      (e) => {
+        if (e.__forgeHapticHandled) return;
+        const el = e.composedPath().find((n) => n?.dataset?.haptic);
+        if (!el || isHapticTargetDisabled(el)) return;
+        e.__forgeHapticHandled = true;
+        this._haptic(el.dataset.haptic);
+      },
+      { capture: true }
+    );
+  }
+
+  _haptic(type = "light") {
+    if (this._config?.haptics === false) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (!VALID_HAPTIC_TYPES.has(type)) return;
+    if (type === "selection") {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - (this._lastSelectionHaptic || 0) < HAPTIC_SELECTION_THROTTLE_MS) return;
+      this._lastSelectionHaptic = now;
+    }
+    dispatchCompanionHaptic(type);
+  }
+
+  _isCurrentUserAdmin() {
+    if (this._hass && this._hass.user) {
+      return this._hass.user.is_admin === true;
+    }
+    return this.dataset.role !== "live-editor" && this.dataset.liveDrawer !== "true";
+  }
+
+  _isVisibleAdminUser() {
+    return Boolean(this._hass && this._hass.user && this._hass.user.is_admin === true);
+  }
+
+  _isRestrictedNonAdmin() {
+    return Boolean(this._config?.admin_lock) && !this._isCurrentUserAdmin();
   }
 
   set hass(hass) {
+    const prevAdmin = this._hass?.user?.is_admin;
+    const prevUserId = this._hass?.user?.id;
     this._hass = hass;
-    this._syncWeatherDatalist();
+    if (this._rendered) {
+      if (prevAdmin !== hass?.user?.is_admin || prevUserId !== hass?.user?.id) {
+        this._syncAdminLockVisibility();
+      }
+      if (EDITOR_HAS_HA_PICKERS) {
+        this._syncHaPickers();
+      }
+    }
   }
 
   get hass() {
     return this._hass;
+  }
+
+  set lovelace(lovelace) {
+    this._lovelace = lovelace;
+  }
+
+  get lovelace() {
+    return this._lovelace;
   }
 
   setConfig(config) {
@@ -766,21 +1025,7 @@ class EndlessRoadtripEditor extends HTMLElement {
     if (!this._rendered) {
       this._buildDOM();
     }
-    this._syncWeatherDatalist();
     this._syncControlsFromConfig();
-  }
-
-  _syncWeatherDatalist() {
-    if (!this._rendered || !this._hass?.states) return;
-    const list = this.shadowRoot.querySelector("#weather-entities-list");
-    if (!list) return;
-    const ids = Object.keys(this._hass.states).filter((k) => k.startsWith("weather."));
-    list.innerHTML = "";
-    for (const id of ids) {
-      const opt = document.createElement("option");
-      opt.value = id;
-      list.appendChild(opt);
-    }
   }
 
   _buildDOM() {
@@ -791,6 +1036,42 @@ class EndlessRoadtripEditor extends HTMLElement {
           box-sizing: border-box;
           font-family: var(--ha-font-family-body, var(--paper-font-body1_-_font-family, Roboto, Noto, system-ui, -apple-system, sans-serif));
           color: var(--primary-text-color, #212121);
+        }
+        ha-icon {
+          --mdc-icon-size: 17px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
+        }
+        .admin-lock-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 9px 11px;
+          margin-bottom: 12px;
+          border-radius: 9px;
+          border: 1px solid var(--ha-card-border-color, var(--divider-color, rgba(0, 0, 0, 0.14)));
+          background: var(--secondary-background-color, rgba(3, 169, 244, 0.08));
+          background: color-mix(in srgb, var(--primary-color, #03a9f4) 9%, var(--secondary-background-color, #f5f5f5));
+        }
+        .admin-lock-row[hidden],
+        .control-row[hidden],
+        .editor-footer[hidden] {
+          display: none !important;
+        }
+        .admin-lock-label {
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+          font-size: 13px;
+          font-weight: 600;
+          color: var(--primary-text-color, #212121);
+          cursor: pointer;
+        }
+        .admin-lock-label ha-icon {
+          color: var(--primary-color, #03a9f4);
         }
         .editor-root {
           display: flex;
@@ -842,6 +1123,16 @@ class EndlessRoadtripEditor extends HTMLElement {
         input[type="text"]:focus,
         select:focus {
           border-color: var(--primary-color, #03a9f4);
+        }
+        input[type="text"]:focus-visible,
+        select:focus-visible,
+        input[type="range"]:focus-visible,
+        input[type="color"]:focus-visible,
+        input[type="checkbox"]:focus-visible,
+        .color-swatch:focus-visible,
+        .reset-btn:focus-visible {
+          outline: 2px solid var(--primary-color, #03a9f4);
+          outline-offset: 2px;
         }
         input[type="range"] {
           width: 100%;
@@ -905,6 +1196,9 @@ class EndlessRoadtripEditor extends HTMLElement {
         }
         .reset-btn {
           appearance: none;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
           border: 1px solid var(--error-color, #db4437);
           border-color: color-mix(in srgb, var(--error-color, #db4437) 45%, transparent);
           background: rgba(219, 68, 55, 0.1);
@@ -922,20 +1216,59 @@ class EndlessRoadtripEditor extends HTMLElement {
           background: color-mix(in srgb, var(--error-color, #db4437) 18%, transparent);
         }
       </style>
-      <datalist id="weather-entities-list"></datalist>
+      <div class="admin-lock-row" data-role="admin-lock-row" hidden>
+        <label
+          class="admin-lock-label"
+          for="ctrl-admin_lock"
+          title="When checked, non-admin users can only adjust user-specific settings (or the Settings Gear hides when none exist)"
+        >
+          <ha-icon icon="mdi:shield-lock-outline" aria-hidden="true"></ha-icon>
+          <span>Admin Lock</span>
+        </label>
+        <input
+          type="checkbox"
+          id="ctrl-admin_lock"
+          data-key="admin_lock"
+          data-role="admin-lock"
+          data-haptic="light"
+          aria-label="Admin Lock"
+        />
+      </div>
       <div class="editor-root" data-role="editor-controls"></div>
-      <div class="editor-footer">
-        <button type="button" class="reset-btn" data-role="reset-defaults">
-          Reset to Defaults
+      <div class="editor-footer" data-role="editor-footer">
+        <button
+          type="button"
+          class="reset-btn"
+          data-role="reset-defaults"
+          data-haptic="heavy"
+          title="Reset card settings to defaults"
+        >
+          <ha-icon icon="mdi:restore" aria-hidden="true"></ha-icon>
+          <span>Reset to Defaults</span>
         </button>
       </div>
     `;
+
+    this._initHaptics();
+
+    const adminLockInput = this.shadowRoot.querySelector('[data-role="admin-lock"]');
+    adminLockInput.addEventListener("change", () => {
+      if (!this._isCurrentUserAdmin()) {
+        adminLockInput.checked = Boolean(this._config?.admin_lock);
+        return;
+      }
+      this._updateField("admin_lock", adminLockInput.checked);
+    });
 
     const container = this.shadowRoot.querySelector('[data-role="editor-controls"]');
 
     for (const field of EDITOR_SCHEMA) {
       const row = document.createElement("div");
       row.className = field.type === "boolean" ? "control-row inline" : "control-row";
+      row.dataset.scope = field.scope === "user" ? "user" : "card";
+      if (field.scope === "user") {
+        row.dataset.userSetting = "true";
+      }
 
       if (field.type === "boolean") {
         const label = document.createElement("label");
@@ -947,8 +1280,14 @@ class EndlessRoadtripEditor extends HTMLElement {
         input.type = "checkbox";
         input.id = `ctrl-${field.key}`;
         input.dataset.key = field.key;
+        if (field.key !== "haptics") {
+          input.dataset.haptic = "light";
+        }
         input.addEventListener("change", () => {
           this._updateField(field.key, input.checked);
+          if (field.key === "haptics" && input.checked) {
+            this._haptic("light");
+          }
         });
         row.append(label, input);
       } else if (field.type === "range") {
@@ -972,6 +1311,10 @@ class EndlessRoadtripEditor extends HTMLElement {
         input.addEventListener("input", () => {
           const numericVal = Number(input.value);
           badge.textContent = `${numericVal}${field.unit || ""}`;
+          if (String(numericVal) !== input.dataset.lastStepVal) {
+            input.dataset.lastStepVal = String(numericVal);
+            this._haptic("selection");
+          }
           this._updateField(field.key, numericVal);
         });
         row.append(header, input);
@@ -993,6 +1336,7 @@ class EndlessRoadtripEditor extends HTMLElement {
           select.appendChild(optionEl);
         }
         select.addEventListener("change", () => {
+          this._haptic("selection");
           this._updateField(field.key, select.value);
         });
         row.append(header, select);
@@ -1014,6 +1358,7 @@ class EndlessRoadtripEditor extends HTMLElement {
         input.id = `ctrl-${field.key}`;
         input.dataset.key = field.key;
         input.title = "Custom Paint Color";
+        input.setAttribute("aria-label", "Custom Paint Color");
 
         const swatchesWrap = document.createElement("div");
         swatchesWrap.className = "color-swatches";
@@ -1032,6 +1377,7 @@ class EndlessRoadtripEditor extends HTMLElement {
           btn.className = "color-swatch";
           btn.style.backgroundColor = preset.value;
           btn.dataset.swatchValue = preset.value.toLowerCase();
+          btn.dataset.haptic = "light";
           btn.title = preset.label;
           btn.setAttribute("aria-label", preset.label);
           btn.addEventListener("click", () => {
@@ -1050,6 +1396,19 @@ class EndlessRoadtripEditor extends HTMLElement {
         });
         colorWrap.append(input, swatchesWrap);
         row.append(header, colorWrap);
+      } else if (field.type === "entity" || field.type === "icon") {
+        const header = document.createElement("div");
+        header.className = "control-header";
+        const label = document.createElement("label");
+        label.setAttribute("for", `ctrl-${field.key}`);
+        label.textContent = field.label;
+        header.append(label);
+
+        const pickerSlot = document.createElement("div");
+        pickerSlot.dataset.pickerSlotFor = field.key;
+        this._mountPickerControl(pickerSlot, field);
+
+        row.append(header, pickerSlot);
       } else {
         const header = document.createElement("div");
         header.className = "control-header";
@@ -1063,9 +1422,6 @@ class EndlessRoadtripEditor extends HTMLElement {
         input.id = `ctrl-${field.key}`;
         input.dataset.key = field.key;
         input.placeholder = field.placeholder || "";
-        if (field.key === "weather_entity") {
-          input.setAttribute("list", "weather-entities-list");
-        }
         input.addEventListener("input", () => {
           this._updateField(field.key, input.value);
         });
@@ -1078,28 +1434,300 @@ class EndlessRoadtripEditor extends HTMLElement {
     resetBtn.addEventListener("click", () => {
       this._resetToDefaults();
     });
+
     this._rendered = true;
+    this._syncAdminLockVisibility();
+    this._syncHaPickers();
+  }
+
+  _syncAdminLockVisibility() {
+    if (!this._rendered || !this.shadowRoot) return;
+    const adminLockRow = this.shadowRoot.querySelector('[data-role="admin-lock-row"]');
+    if (adminLockRow) {
+      adminLockRow.hidden = !this._isVisibleAdminUser();
+    }
+    const restrictToUserOnly = this._isRestrictedNonAdmin();
+    for (const row of this.shadowRoot.querySelectorAll(".control-row")) {
+      row.hidden = restrictToUserOnly && row.dataset.scope !== "user";
+    }
+    const footer = this.shadowRoot.querySelector('[data-role="editor-footer"]');
+    if (footer) {
+      footer.hidden = restrictToUserOnly;
+    }
+  }
+
+  _computePickerDomainSig(field) {
+    const lang = this._hass?.locale?.language || "";
+    if (field.type !== "entity") {
+      return `icon:${this._hass ? "1" : "0"}:${lang}`;
+    }
+    const states = this._hass?.states;
+    if (!states) {
+      return `entity:empty:${lang}`;
+    }
+    const domains = field.domain
+      ? new Set(
+          (Array.isArray(field.domain) ? field.domain : [field.domain]).map((d) =>
+            String(d).toLowerCase()
+          )
+        )
+      : null;
+    const entries = [];
+    for (const entId of Object.keys(states)) {
+      const dotIdx = entId.indexOf(".");
+      if (dotIdx <= 0) continue;
+      const dom = entId.slice(0, dotIdx).toLowerCase();
+      if (domains && !domains.has(dom)) continue;
+      const st = states[entId];
+      entries.push(
+        `${entId}\u0001${st?.state ?? ""}\u0001${st?.attributes?.friendly_name ?? ""}\u0001${st?.attributes?.icon ?? ""}`
+      );
+    }
+    entries.sort();
+    return `entity:${lang}:${entries.join("\u0002")}`;
+  }
+
+  _isPickerSlotBusy(slotEl) {
+    if (!slotEl) return false;
+    const recentPointer = Date.now() - (slotEl._forgePointerTs || 0) < 650;
+    if (recentPointer) return true;
+    if (typeof slotEl.matches === "function" && slotEl.matches(":focus-within")) {
+      return true;
+    }
+    const active = this.shadowRoot?.activeElement;
+    return Boolean(active && slotEl.contains(active));
+  }
+
+  _bindPickerInteractionGuard(slotEl, field) {
+    if (!slotEl || slotEl._forgePickerGuardBound) return;
+    slotEl._forgePickerGuardBound = true;
+    const markPointer = () => {
+      slotEl._forgePointerTs = Date.now();
+    };
+    slotEl.addEventListener("pointerdown", markPointer, { passive: true });
+    slotEl.addEventListener("touchstart", markPointer, { passive: true });
+    slotEl.addEventListener("focusout", () => {
+      if (slotEl._forgeFlushTimer) {
+        clearTimeout(slotEl._forgeFlushTimer);
+      }
+      slotEl._forgeFlushTimer = setTimeout(() => {
+        slotEl._forgeFlushTimer = null;
+        if (!this.isConnected || this._isPickerSlotBusy(slotEl)) return;
+        if (slotEl.dataset.pendingHassSync === "true") {
+          delete slotEl.dataset.pendingHassSync;
+          this._syncSinglePickerSlot(slotEl, field);
+        }
+      }, 90);
+    });
+  }
+
+  _mountPickerControl(slotEl, field, useHaSelector = this._canMountHaSelector()) {
+    if (!slotEl) return;
+    this._bindPickerInteractionGuard(slotEl, field);
+    const desiredMode = useHaSelector ? "ha-selector" : "fallback";
+    if (slotEl.dataset.pickerMode === desiredMode) return;
+
+    slotEl.replaceChildren();
+    slotEl.dataset.pickerMode = desiredMode;
+    slotEl.dataset.domainSig = this._computePickerDomainSig(field);
+    const curVal = String(this._config[field.key] ?? DEFAULT_CONFIG[field.key] ?? "");
+
+    if (useHaSelector) {
+      const sel = document.createElement("ha-selector");
+      sel.id = `ctrl-${field.key}`;
+      sel.dataset.key = field.key;
+      sel.dataset.haSelectorKind = field.type;
+      sel.hass = this._hass;
+      sel.label = "";
+      sel.selector = getMemoizedHaSelector(field);
+      sel.value = curVal;
+      sel.addEventListener("value-changed", (ev) => {
+        ev.stopPropagation();
+        const nextVal = typeof ev.detail?.value === "string" ? ev.detail.value : "";
+        this._haptic("selection");
+        this._updateField(field.key, nextVal);
+      });
+      slotEl.appendChild(sel);
+      return;
+    }
+
+    if (field.type === "entity") {
+      const select = document.createElement("select");
+      select.id = `ctrl-${field.key}`;
+      select.dataset.key = field.key;
+      select.dataset.fallbackSelectFor = field.key;
+      select.setAttribute("aria-label", field.label || field.key);
+      this._populateFallbackEntitySelect(select, field, curVal);
+      select.addEventListener("change", () => {
+        this._haptic("selection");
+        this._updateField(field.key, select.value);
+      });
+      slotEl.appendChild(select);
+      return;
+    }
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.id = `ctrl-${field.key}`;
+    input.dataset.key = field.key;
+    input.setAttribute("aria-label", field.label || field.key);
+    input.placeholder = field.placeholder || "mdi:weather-partly-cloudy";
+    input.value = curVal;
+    input.addEventListener("change", () => {
+      this._updateField(field.key, input.value.trim());
+    });
+    slotEl.appendChild(input);
+  }
+
+  _populateFallbackEntitySelect(selectEl, field, explicitValue = undefined) {
+    if (!selectEl) return;
+    const curVal =
+      explicitValue !== undefined
+        ? String(explicitValue ?? "")
+        : String(this._config[field.key] ?? DEFAULT_CONFIG[field.key] ?? "");
+    const states = this._hass?.states || {};
+    const domains = field.domain
+      ? new Set(
+          (Array.isArray(field.domain) ? field.domain : [field.domain]).map((d) =>
+            String(d).toLowerCase()
+          )
+        )
+      : null;
+
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = field.placeholder || "— None —";
+    const optionNodes = [noneOpt];
+
+    const matchedIds = [];
+    for (const entId of Object.keys(states)) {
+      const dotIdx = entId.indexOf(".");
+      if (dotIdx <= 0) continue;
+      const dom = entId.slice(0, dotIdx).toLowerCase();
+      if (domains && !domains.has(dom)) continue;
+      matchedIds.push(entId);
+    }
+    matchedIds.sort();
+
+    let hasCurrent = curVal === "";
+    for (const entId of matchedIds) {
+      const st = states[entId];
+      const friendly = String(st?.attributes?.friendly_name || entId);
+      const opt = document.createElement("option");
+      opt.value = entId;
+      opt.textContent = friendly !== entId ? `${friendly} (${entId})` : entId;
+      if (entId === curVal) {
+        hasCurrent = true;
+      }
+      optionNodes.push(opt);
+    }
+
+    if (!hasCurrent && curVal) {
+      const customOpt = document.createElement("option");
+      customOpt.value = curVal;
+      customOpt.textContent = curVal;
+      optionNodes.splice(1, 0, customOpt);
+    }
+
+    selectEl.replaceChildren(...optionNodes);
+    selectEl.value = curVal;
+  }
+
+  _syncSinglePickerSlot(slotEl, field) {
+    if (!slotEl) return;
+    this._bindPickerInteractionGuard(slotEl, field);
+    const useHaSelector = this._canMountHaSelector();
+    const desiredMode = useHaSelector ? "ha-selector" : "fallback";
+    const currentMode = slotEl.dataset.pickerMode || "";
+    const nextSig = this._computePickerDomainSig(field);
+
+    if (currentMode === desiredMode && slotEl.dataset.domainSig === nextSig) {
+      return;
+    }
+
+    if (currentMode !== "" && this._isPickerSlotBusy(slotEl)) {
+      slotEl.dataset.pendingHassSync = "true";
+      return;
+    }
+
+    delete slotEl.dataset.pendingHassSync;
+    if (currentMode !== desiredMode) {
+      this._mountPickerControl(slotEl, field, useHaSelector);
+      return;
+    }
+
+    slotEl.dataset.domainSig = nextSig;
+    if (useHaSelector) {
+      const sel = slotEl.querySelector("ha-selector");
+      if (sel) {
+        sel.hass = this._hass;
+      }
+    } else if (field.type === "entity") {
+      const fallbackSelect = slotEl.querySelector(`[data-fallback-select-for="${field.key}"]`);
+      this._populateFallbackEntitySelect(fallbackSelect, field);
+    }
+  }
+
+  _syncHaPickers() {
+    if (!this._rendered || !EDITOR_HAS_HA_PICKERS) return;
+    for (const field of EDITOR_SCHEMA) {
+      if (field.type !== "entity" && field.type !== "icon") continue;
+      const slotEl = this.shadowRoot.querySelector(`[data-picker-slot-for="${field.key}"]`);
+      if (!slotEl) continue;
+      this._syncSinglePickerSlot(slotEl, field);
+    }
   }
 
   _syncControlsFromConfig() {
     if (!this._rendered) return;
+
+    const adminLockInput = this.shadowRoot.querySelector('[data-role="admin-lock"]');
+    if (adminLockInput) {
+      adminLockInput.checked = Boolean(this._config.admin_lock ?? DEFAULT_CONFIG.admin_lock);
+    }
+    this._syncAdminLockVisibility();
+
     for (const field of EDITOR_SCHEMA) {
       const control = this.shadowRoot.querySelector(`[data-key="${field.key}"]`);
       if (!control) continue;
       const val = this._config[field.key] ?? DEFAULT_CONFIG[field.key];
       if (field.type === "boolean") {
         control.checked = Boolean(val);
-      } else if (this.shadowRoot.activeElement !== control) {
-        control.value = String(val ?? "");
+      } else if (control.tagName === "HA-SELECTOR") {
+        if ((control.value || "") !== String(val ?? "")) {
+          control.value = String(val ?? "");
+        }
+      } else {
+        if (
+          control.tagName === "SELECT" &&
+          control.dataset.fallbackSelectFor === field.key &&
+          val &&
+          !Array.from(control.options).some((opt) => opt.value === String(val))
+        ) {
+          this._populateFallbackEntitySelect(control, field, String(val));
+        }
+        if (this.shadowRoot.activeElement !== control) {
+          control.value =
+            field.type === "color" ? normalizeHexColor(val) : String(val ?? "");
+        }
+        if (field.type === "range") {
+          control.dataset.lastStepVal = String(val ?? "");
+        }
       }
       const badge = this.shadowRoot.querySelector(`[data-badge-for="${field.key}"]`);
       if (badge) {
         badge.textContent =
-          field.type === "range" ? `${val}${field.unit || ""}` : String(val ?? "");
+          field.type === "range"
+            ? `${val}${field.unit || ""}`
+            : field.type === "color"
+              ? normalizeHexColor(val)
+              : String(val ?? "");
       }
       if (field.type === "color") {
-        const norm = String(val ?? "").toLowerCase();
-        const swatchesWrap = this.shadowRoot.querySelector(`[data-swatchesFor="${field.key}"], [data-swatches-for="${field.key}"]`);
+        const norm = normalizeHexColor(val);
+        const swatchesWrap = this.shadowRoot.querySelector(
+          `[data-swatchesFor="${field.key}"], [data-swatches-for="${field.key}"]`
+        );
         if (swatchesWrap) {
           for (const btn of swatchesWrap.querySelectorAll(".color-swatch")) {
             btn.dataset.selected = String(btn.dataset.swatchValue === norm);
@@ -1110,19 +1738,29 @@ class EndlessRoadtripEditor extends HTMLElement {
   }
 
   _updateField(key, value) {
+    if (key === "admin_lock" && !this._isCurrentUserAdmin()) {
+      return;
+    }
+    if (this._isRestrictedNonAdmin() && !USER_SPECIFIC_KEYS.has(key)) {
+      return;
+    }
     const nextConfig = {
       ...deepClone(this._config),
       [key]: value,
       type: `custom:${CARD_TAG}`,
     };
     this._config = nextConfig;
+    if (key === "admin_lock") {
+      this._syncAdminLockVisibility();
+    }
     this._emitConfigChanged(nextConfig);
   }
 
   _resetToDefaults() {
-    const isLiveDrawer = this.dataset.role === "live-editor";
-    const preservedCardId =
-      this._config?.card_id || (isLiveDrawer ? "default" : generateUniqueCardId());
+    if (this._isRestrictedNonAdmin()) {
+      return;
+    }
+    const preservedCardId = this._config?.card_id || generateUniqueCardId();
     const resetConfig = {
       ...deepClone(DEFAULT_CONFIG),
       type: `custom:${CARD_TAG}`,
@@ -1135,16 +1773,13 @@ class EndlessRoadtripEditor extends HTMLElement {
 
   _emitConfigChanged(updatedConfig) {
     const nextConfig = deepClone(updatedConfig);
-    const isLiveDrawer = this.dataset.role === "live-editor";
-    if (!isLiveDrawer) {
+    if (this.dataset.role !== "live-editor" && this.dataset.liveDrawer !== "true") {
       if (!nextConfig.card_id || nextConfig.card_id === "default") {
         nextConfig.card_id = generateUniqueCardId();
         this._config.card_id = nextConfig.card_id;
       }
-      clearLocalConfigOverride("default");
-      clearLocalConfigOverride(nextConfig.card_id);
-      void writeUserConfigOverride(this._hass, "default", null);
-      void writeUserConfigOverride(this._hass, nextConfig.card_id, null);
+      clearUserConfigOverride(this._hass, "default");
+      clearUserConfigOverride(this._hass, nextConfig.card_id);
     }
     this.dispatchEvent(
       new CustomEvent("config-changed", {
@@ -1200,7 +1835,10 @@ const MESH = Object.freeze({
   JEEP_WIPER: 36,
   MIRROR_REAR: 37,
   MIRROR_SIDE: 38,
-  COUNT: 39,
+  FALLEN_LOG: 39,
+  ROCK_SLAB: 40,
+  TRAIL_MARKER: 41,
+  COUNT: 42,
 });
 
 function addWheels(m, wx, wy, zFront, zRear, r, thick) {
@@ -2343,6 +2981,59 @@ function buildMeshAtlas(gl) {
     }
   }
 
+  // 39. Fallen Mossy Forest / Coastal Driftwood Log (horizontal along Z, tintable via aux = 5)
+  {
+    const m = builders[MESH.FALLEN_LOG];
+    const bark = [0.46, 0.34, 0.23];
+    const endGrain = [0.68, 0.56, 0.38];
+    const moss = [0.22, 0.44, 0.20];
+    const segs = 7;
+    const r0 = 0.26;
+    const r1 = 0.21;
+    const z0 = -2.1;
+    const z1 = 2.1;
+    const yC = 0.23;
+    for (let s = 0; s < segs; s++) {
+      const a0 = (s / segs) * TAU;
+      const a1 = ((s + 1) / segs) * TAU;
+      const c0 = cos(a0), s0 = sin(a0);
+      const c1 = cos(a1), s1 = sin(a1);
+      const p0 = [c0 * r0, yC + s0 * r0, z0];
+      const p1 = [c1 * r0, yC + s1 * r0, z0];
+      const p2 = [c1 * r1, yC + s1 * r1 - 0.03, z1];
+      const p3 = [c0 * r1, yC + s0 * r1 - 0.03, z1];
+      m.faceQuad(p0, p1, p2, p3, bark, 5);
+      m.faceTri([0, yC, z0], p1, p0, endGrain, 5);
+      m.faceTri([0, yC - 0.03, z1], p3, p2, endGrain, 5);
+    }
+    m.box(0.03, yC + r0 * 0.85, -0.35, 0.26, 0.09, 1.85, moss, 5, false);
+    m.taperBox(0.18, yC + 0.12, 0.65, 0.14, 0.14, yC + 0.58, 0.07, 0.07, bark, 5, 0.24, -0.15);
+  }
+
+  // 40. Stepped Off-Road Rock Crawl Ledge & Sandstone Slab (tintable via aux = 5)
+  {
+    const m = builders[MESH.ROCK_SLAB];
+    const rockBase = [0.62, 0.58, 0.53];
+    const rockTop = [0.70, 0.66, 0.60];
+    const rockDark = [0.48, 0.45, 0.41];
+    m.taperBox(0, -0.25, 0, 3.6, 4.2, 0.34, 3.0, 3.4, rockBase, 5, 0.12, -0.10);
+    m.taperBox(-0.18, 0.32, -0.22, 2.35, 2.55, 0.64, 1.75, 1.85, rockTop, 5, 0.16, 0.14);
+    m.taperBox(0.75, 0.12, 0.85, 1.45, 1.55, 0.44, 0.95, 1.05, rockDark, 5, -0.1, 0.08);
+  }
+
+  // 41. Wooden 4x4 Trailhead Post with Reflective Amber Diamond Blaze
+  {
+    const m = builders[MESH.TRAIL_MARKER];
+    const post = [0.42, 0.30, 0.20];
+    m.box(0, 0.82, 0, 0.18, 1.75, 0.18, post, 0, false);
+    m.taperBox(0, 1.69, 0, 0.18, 0.18, 1.82, 0.04, 0.04, post, 0);
+    // Diamond 4x4 trail marker facing approaching traffic (+Z)
+    const signZ = 0.105;
+    const blaze = [0.96, 0.58, 0.12];
+    m.faceQuad([0, 1.18, signZ], [0.22, 1.40, signZ], [0, 1.62, signZ], [-0.22, 1.40, signZ], blaze, 4);
+    m.box(0, 1.40, signZ + 0.012, 0.15, 0.045, 0.02, [0.12, 0.12, 0.14], 0, false);
+  }
+
   // Pack all meshes into a single shared static VBO & Uint32 IBO
   let totalFloats = 0;
   let totalIndices = 0;
@@ -2523,12 +3214,19 @@ out vec3 vWorldPos;
 out vec3 vNormal;
 out vec3 vColor;
 out vec3 vMeta;
+out vec3 vMasks; // x: asphaltMask, y: waterMask, z: trailMask
 
 void main() {
+  int col = gl_VertexID % 11;
   vWorldPos = aPos;
   vNormal = aNrm;
   vColor = aCol;
   vMeta = aMeta;
+  vMasks = vec3(
+    (col >= 4 && col <= 6) ? 1.0 : 0.0,
+    (aMeta.z < -0.5) ? 1.0 : 0.0,
+    (aMeta.z >= 4.5) ? 1.0 : 0.0
+  );
   gl_Position = uViewProj * vec4(aPos, 1.0);
 }
 `;
@@ -2539,6 +3237,7 @@ in vec3 vWorldPos;
 in vec3 vNormal;
 in vec3 vColor;
 in vec3 vMeta;
+in vec3 vMasks;
 out vec4 fragColor;
 
 uniform vec3 uCamPos;
@@ -2551,6 +3250,7 @@ uniform vec3 uJeepLightPos;
 uniform vec3 uJeepLightDir;
 uniform float uHeadlightStrength;
 uniform vec4 uPlaneShadow; // xyz: shadow center on ground, w: shadow radius (0 = inactive)
+uniform float uOffroadType; // 5.0 = mud bog, 6.0 = beach sand dunes, 7.0 = rocky foothill climb
 
 float lineMask(float dist, float halfWidth, float aa) {
   return 1.0 - ss(halfWidth - aa, halfWidth + aa, abs(dist));
@@ -2568,18 +3268,7 @@ void main() {
   float s = vMeta.y;
   float code = vMeta.z;
 
-  if (code < -0.5) {
-    // Procedural River / Canyon / Coastal Ocean Water
-    vec2 wuv = vWorldPos.xz * 0.14;
-    float w1 = sin(wuv.x * 2.3 + uEnvParams.z * 1.6 + sin(wuv.y * 1.4)) * 0.5;
-    float w2 = cos(wuv.y * 3.1 - uEnvParams.z * 1.25 + wuv.x * 0.9) * 0.5;
-    N = normalize(vec3((w1 - w2) * 0.16, 1.0, (w1 + w2) * 0.16));
-    float fres = pow(1.0 - sat(dot(N, vd)), 4.0);
-    float crest = ss(0.36, 0.48, w1 * 0.5 + w2 * 0.5 + 0.25);
-    alb = mix(vColor, uFogCol * 0.9 + vec3(0.06, 0.12, 0.16), fres * 0.65);
-    alb = mix(alb, vec3(0.86, 0.92, 0.95), crest * 0.22);
-    specMask = 0.85;
-  } else if (code >= 1.95) {
+  if (vMasks.x > 0.01 && code >= 1.95) {
     // Crowned Asphalt Road Surface + Dynamic 2 / 3 / 6 Lane Markings
     float laneBlend = clamp(code - 2.0, 0.0, 2.0);
     float w2 = sat(1.0 - laneBlend);
@@ -2627,6 +3316,69 @@ void main() {
     float macro = vn2(vWorldPos.xz * 0.16) * 0.65 + vn2(vWorldPos.xz * 0.62) * 0.35;
     alb = vColor * (0.80 + 0.38 * macro);
     alb *= mix(1.0, 0.76, uEnvParams.y);
+
+    if (vMasks.z > 0.02) {
+      // Off-Road Trail Corridor (u holds local lateral offset from winding trail centerline)
+      float rut = exp(-pow((abs(u) - 0.88) * 2.1, 2.0));
+      float centerBerm = exp(-pow(u * 1.35, 2.0));
+      vec3 trailAlb = alb;
+      vec3 trailN = N;
+      float trailSpec = 0.12;
+
+      if (uOffroadType < 5.5) {
+        // 5.0: Deep Churned Mud Two-Track & Standing Rut Water (Forest / Tropics / Urban Bog)
+        float clods = vn2(vec2(u * 2.7, s * 1.25)) * 0.62 + vn2(vec2(u * 8.2, s * 4.1)) * 0.38;
+        float puddle = ss(0.46, 0.74, vn2(vec2(s * 0.16, u * 0.55))) * rut;
+        trailAlb = vColor * (0.72 + 0.48 * clods) * mix(1.0, 0.48, rut * 0.85);
+        trailAlb = mix(trailAlb, vColor * 1.12, centerBerm * 0.22);
+        vec3 murkyRefl = mix(vColor * 0.52, uFogCol * 0.62 + vec3(0.09, 0.06, 0.03), 0.55);
+        trailAlb = mix(trailAlb, murkyRefl, puddle * 0.84);
+        trailN = normalize(N + vec3((clods - 0.5) * 0.22, 0.0, 0.0));
+        trailSpec = 0.18 + rut * 0.46 + puddle * 0.34;
+      } else if (uOffroadType < 6.5) {
+        // 6.0: Wind-Rippled Coastal Beach Sand Dunes (Coast)
+        float ripple = sin(u * 5.6 + s * 0.85 + vn2(vec2(u * 0.45, s * 0.24)) * 5.0) * 0.5 + 0.5;
+        float grain = vn2(vec2(u * 9.0, s * 7.2));
+        trailAlb = vColor * (0.90 + 0.14 * ripple + 0.08 * grain) * mix(1.0, 0.83, rut);
+        trailN = normalize(N + vec3((ripple - 0.5) * 0.12, 0.0, 0.0));
+        trailSpec = 0.16 + 0.14 * grain + uEnvParams.y * 0.35;
+      } else {
+        // 7.0: Rocky Foothill Climb & Crushed Shale Ledges (Country / City Scramble)
+        float strata = abs(fract(s * 0.22 + vn2(vec2(u * 0.75, s * 0.18)) * 1.4) - 0.5) * 2.0;
+        float grit = vn2(vec2(u * 4.4, s * 3.2)) * 0.64 + vn2(vec2(u * 12.0, s * 9.5)) * 0.36;
+        trailAlb = vColor * (0.74 + 0.34 * grit + 0.18 * ss(0.54, 0.92, strata));
+        trailAlb = mix(trailAlb, trailAlb * 1.16 + vec3(0.06, 0.04, 0.02), rut * 0.45);
+        trailN = normalize(N + vec3((grit - 0.5) * 0.24, 0.0, (strata - 0.5) * 0.18));
+        trailSpec = 0.10 + uEnvParams.y * 0.42;
+      }
+
+      float tw = ss(0.08, 0.72, vMasks.z);
+      alb = mix(alb, trailAlb, tw);
+      N = normalize(mix(N, trailN, tw));
+      specMask = mix(specMask, trailSpec, tw);
+    }
+
+    if (vMasks.y > 0.02) {
+      // Procedural River / Canyon / Coastal Ocean Water (+ foamy surf shoreline against beach dunes)
+      vec2 wuv = vWorldPos.xz * 0.14;
+      float w1 = sin(wuv.x * 2.3 + uEnvParams.z * 1.6 + sin(wuv.y * 1.4)) * 0.5;
+      float w2 = cos(wuv.y * 3.1 - uEnvParams.z * 1.25 + wuv.x * 0.9) * 0.5;
+      vec3 waterN = normalize(vec3((w1 - w2) * 0.16, 1.0, (w1 + w2) * 0.16));
+      float fres = pow(1.0 - sat(dot(waterN, vd)), 4.0);
+      float crest = ss(0.36, 0.48, w1 * 0.5 + w2 * 0.5 + 0.25);
+      vec3 waterAlb = mix(vColor, uFogCol * 0.9 + vec3(0.06, 0.12, 0.16), fres * 0.65);
+      waterAlb = mix(waterAlb, vec3(0.86, 0.92, 0.95), crest * 0.22);
+
+      float ww = (vMasks.z > 0.04) ? ss(0.11, 0.24, vMasks.y) : ss(0.24, 0.72, vMasks.y);
+      alb = mix(alb, waterAlb, ww);
+      if (vMasks.z > 0.04) {
+        float surfBand = ss(0.06, 0.14, vMasks.y) * (1.0 - ss(0.19, 0.30, vMasks.y));
+        float waveWash = 0.52 + 0.48 * sin(s * 0.24 + uEnvParams.z * 2.2);
+        alb = mix(alb, vec3(0.90, 0.95, 0.97), surfBand * waveWash * 0.78);
+      }
+      N = normalize(mix(N, waterN, ww));
+      specMask = mix(specMask, 0.85, ww);
+    }
   }
 
   // Analytical directional sun/moon + hemisphere ambient
@@ -2780,11 +3532,12 @@ uniform vec3 uAmbCol;
 uniform vec3 uFogCol;
 uniform vec4 uEnvParams; // x: fogDensity, y: wetness, z: time, w: nightFactor
 uniform vec3 uJeepColor;
+uniform vec4 uJeepDirt;  // rgb: mud/sand/dust tint, a: dirt coverage [0..1]
 uniform vec3 uJeepLightPos;
 uniform vec3 uJeepLightDir;
 uniform float uHeadlightStrength;
 uniform vec4 uCockpitState; // x: blinker (-1=L, 0=off, +1=R), y: blinkerPulse, z: policeRed, w: policeBlue
-uniform vec4 uDashReadout;  // x: speedInt, y: isKmh (1.0=KMH, 0.0=MPH), z: unused, w: unused
+uniform vec4 uDashReadout;  // x: speedInt, y: isKmh (1.0=KMH, 0.0=MPH), z: offroad4x4 (1.0=4X4), w: unused
 
 float segBar(vec2 p, vec2 a, vec2 b, float th) {
   vec2 pa = p - a;
@@ -2836,7 +3589,7 @@ void main() {
 
   // Material decoding via vAux
   if (abs(vAux - 5.0) < 0.2) {
-    // Tinted vehicle / urban shop / bridge steel
+    // Tinted vehicle / urban shop / bridge steel / off-road logs & rock slabs
     alb = vColor * vTintMode.rgb;
     gloss = 0.48;
   } else if (abs(vAux - 10.0) < 0.2) {
@@ -2844,7 +3597,7 @@ void main() {
     alb = vColor * uJeepColor;
     gloss = 0.42;
   } else if (abs(vAux - 12.0) < 0.2) {
-    // Satin-molded 2022+ JL interior bolster, grab handle & rugged mirror shell
+    // Satin-molded 2022+ JL interior bolster, grab handle, fender flares & rugged mirror shell
     alb = vColor * vTintMode.rgb;
     gloss = 0.30;
   } else if (abs(vAux - 14.0) < 0.2) {
@@ -2872,7 +3625,7 @@ void main() {
       emi = vColor * nightGlow * 1.65;
     }
   } else if (abs(vAux - 4.0) < 0.2) {
-    // Neon accents, highway signs, beacons
+    // Neon accents, highway signs, beacons, 4x4 trail markers
     alb = vColor * vTintMode.rgb;
     float boost = mix(0.22, 1.35, sat(uEnvParams.w * 1.2));
     emi = alb * boost;
@@ -2892,7 +3645,7 @@ void main() {
     float p = step(0.0, -sin(uEnvParams.z * 22.0)) * sat(vExtra);
     emi = vec3(0.12, 0.42, 1.0) * (0.25 + 3.6 * p);
   } else if (abs(vAux - 11.0) < 0.2) {
-    // Jeep Digital OLED Cluster: Turn-Signal Arrows + Centered Digital Speedometer (MPH/KMH)
+    // Jeep Digital OLED Cluster: Turn-Signal Arrows + Centered Digital Speedometer (MPH/KMH) + 4X4 Badge
     vec2 uv = vColor.rg;
     float dashLum = mix(1.90, 1.12, sat(uEnvParams.w));
     gloss = 0.02;
@@ -2912,7 +3665,6 @@ void main() {
     float arrR = turnArrowShape(qR);
     emi += vec3(0.04, 0.16, 0.07) * (arrL + arrR) * 0.45;
     emi += vec3(0.16, 1.0, 0.36) * (arrL * leftOn + arrR * rightOn) * (dashLum * 1.55);
-    // Soft emerald peripheral glow when blinker is active
     emi += vec3(0.08, 0.55, 0.20) * exp(-dot(qL, qL) * 0.45) * leftOn * 0.35 * dashLum;
     emi += vec3(0.08, 0.55, 0.20) * exp(-dot(qR, qR) * 0.45) * rightOn * 0.35 * dashLum;
 
@@ -2924,7 +3676,16 @@ void main() {
     float g2 = glyph3x5(vec2((uv.x - 0.536) / 0.048, uGlyphY), 23533);                 // H
     emi += vec3(0.38, 0.78, 0.92) * max(g0, max(g1, g2)) * 0.65 * dashLum;
 
-    // 3. Centered Digital Speedometer (1-3 dynamically centered 7-segment digits)
+    // 3. Rubicon 4X4 Amber Trail Telltale when Off-Road Mode is Engaged
+    if (uDashReadout.z > 0.05) {
+      float fY = (uv.y - 0.16) / 0.19;
+      float f0 = glyph3x5(vec2((uv.x - 0.705) / 0.046, fY), 23524); // 4
+      float f1 = glyph3x5(vec2((uv.x - 0.763) / 0.046, fY), 23213); // X
+      float f2 = glyph3x5(vec2((uv.x - 0.821) / 0.046, fY), 23524); // 4
+      emi += vec3(1.0, 0.66, 0.14) * max(f0, max(f1, f2)) * uDashReadout.z * 0.95 * dashLum;
+    }
+
+    // 4. Centered Digital Speedometer (1-3 dynamically centered 7-segment digits)
     int spd = clamp(int(floor(uDashReadout.x + 0.5)), 0, 199);
     float digY = (uv.y - 0.08) / 0.52;
     float digW = 0.106;
@@ -2946,6 +3707,28 @@ void main() {
     emi += vec3(0.36, 0.93, 1.0) * (spdMask * 1.18) * dashLum;
   } else {
     alb = vColor * vTintMode.rgb;
+  }
+
+  // Procedural Off-Road Mud, Clay, Dust & Beach-Sand Splatter on Exterior Jeep Hood & Fenders
+  if (
+    isCockpit &&
+    uJeepDirt.a > 0.01 &&
+    (abs(vAux - 10.0) < 0.2 || abs(vAux - 12.0) < 0.2) &&
+    vLocalPos.y < -0.27 &&
+    vLocalPos.z < -1.03
+  ) {
+    float noseProx = ss(-1.12, -2.30, vLocalPos.z);
+    float edgeProx = ss(0.18, 0.64, abs(vLocalPos.x - 0.175));
+    vec2 spUv = vec2((vLocalPos.x - 0.175) * 9.2, vLocalPos.z * 3.3);
+    float streakN = vn2(spUv) * 0.62 + vn2(spUv * 2.9 + vec2(4.7, 9.1)) * 0.38;
+    float dropsN = ss(0.62, 0.80, vn2(spUv * 5.4 + vec2(11.3, 2.9)));
+    float grimeBias = clamp(noseProx * 0.72 + edgeProx * 0.78 + 0.20, 0.0, 1.32);
+    float mudMask = sat(
+      ss(0.86 - uJeepDirt.a * 0.72, 1.02 - uJeepDirt.a * 0.56, streakN * grimeBias) +
+      dropsN * uJeepDirt.a * 0.68
+    );
+    alb = mix(alb, uJeepDirt.rgb * (0.74 + 0.42 * streakN), mudMask * 0.94);
+    gloss = mix(gloss, 0.05 + uEnvParams.y * 0.24, mudMask);
   }
 
   vec3 sunDirLocal = isCockpit ? normalize(vec3(0.25, 0.78, 0.45)) : uSunDir;
@@ -3091,7 +3874,7 @@ void main() {
   float space = iTintMode.a;
   vec3 wp;
   if (abs(space - 1.0) < 0.2) {
-    // Camera-aligned billboard in world space (flares, rain streaks)
+    // Camera-aligned billboard in world space (flares, rain streaks, mud/sand roost particles)
     float ca = cos(iRotSeed.x), sa = sin(iRotSeed.x);
     vec2 q = aPos.xy * vec2(iPosScale.w, iRotSeed.y);
     vec2 rq = vec2(ca * q.x - sa * q.y, sa * q.x + ca * q.y);
@@ -3169,11 +3952,19 @@ void main() {
     float streak = (1.0 - abs(uv.x)) * (1.0 - uv.y * uv.y);
     fragColor = vec4(vTint, sat(streak) * vAlpha * fogVis);
   } else if (vFxType < 4.5) {
-    // 4: Windshield Splash Droplet (cockpit rig space)
-    if (r2 > 1.0) discard;
-    float rim = ss(0.35, 0.92, r2);
-    vec3 c = mix(uSkyMid * 0.9, vec3(0.92, 0.96, 1.0), rim * 0.65);
-    fragColor = vec4(acesTone(c), (0.28 + 0.55 * rim) * (1.0 - ss(0.85, 1.0, r2)) * vAlpha);
+    // 4: Windshield Splash Droplet or Chunky Off-Road Mud/Sand Splatter (cockpit rig space)
+    bool isMud = vTint.b < 0.90 || vTint.r < 0.90;
+    float wob = isMud ? r2 + 0.25 * sin(uv.x * 6.5 + uv.y * 4.1) * cos(uv.y * 5.3 - uv.x * 3.2) : r2;
+    if (wob > 1.0) discard;
+    if (isMud) {
+      float rim = ss(0.28, 0.88, wob);
+      vec3 c = mix(vTint * 0.68, vTint * 1.22 + uSkyMid * 0.10, rim * 0.72);
+      fragColor = vec4(acesTone(c), (0.72 + 0.24 * (1.0 - rim)) * (1.0 - ss(0.80, 1.0, wob)) * vAlpha);
+    } else {
+      float rim = ss(0.35, 0.92, r2);
+      vec3 c = mix(uSkyMid * 0.9, vec3(0.92, 0.96, 1.0), rim * 0.65);
+      fragColor = vec4(acesTone(c), (0.28 + 0.55 * rim) * (1.0 - ss(0.85, 1.0, r2)) * vAlpha);
+    }
   } else if (vFxType < 5.5) {
     // 5: Additive Light Flare (headlights, taillights, streetlights, police strobes)
     float glow = exp(-r2 * 4.2) * (1.0 - ss(0.75, 1.0, r2));
@@ -3183,7 +3974,7 @@ void main() {
     float edge = 1.0 - abs(uv.y) * 0.65;
     float axial = vUvFade.z * vUvFade.z;
     fragColor = vec4(vTint * axial * sat(edge) * vAlpha, 1.0);
-  } else {
+  } else if (vFxType < 7.5) {
     // 7: Drowsy Nighttime Eyelid Blink Curtain (curved upper + lower lids closing to full blackout)
     float arch = (1.0 - uv.x * uv.x) * 0.14 * (1.0 - vAlpha);
     float upperEdge = mix(1.18, -0.08, vAlpha) + arch;
@@ -3191,6 +3982,20 @@ void main() {
     float lidMask = max(ss(upperEdge - 0.14, upperEdge + 0.02, uv.y), 1.0 - ss(lowerEdge - 0.02, lowerEdge + 0.14, uv.y));
     float fullShut = ss(0.92, 0.98, vAlpha);
     fragColor = vec4(0.004, 0.005, 0.009, sat(max(lidMask, fullShut)));
+  } else if (vFxType < 8.5) {
+    // 8: Muddy Off-Road Bog Hole / Tidal Sand Puddle
+    float wob = r2 + 0.21 * sin(uv.x * 4.8 + uv.y * 3.3);
+    if (wob > 1.0) discard;
+    float rim = ss(0.55, 0.90, wob);
+    vec3 waterC = mix(vTint * 0.58 + uSkyMid * 0.34, vTint * 0.88, rim);
+    waterC = mix(uFogCol, waterC, fogVis);
+    fragColor = vec4(acesTone(waterC), (1.0 - ss(0.78, 1.0, wob)) * vAlpha);
+  } else {
+    // 9: 3D Flying Mud Clump, Golden Sand Roost & Rock-Crawl Dust Plume
+    float wob = r2 + 0.22 * sin(uv.x * 5.4 - uv.y * 4.6);
+    if (wob > 1.0) discard;
+    vec3 c = mix(uFogCol, vTint * (0.82 + 0.26 * uv.y), fogVis);
+    fragColor = vec4(acesTone(c), (1.0 - ss(0.32, 1.0, wob)) * vAlpha * fogVis);
   }
 }
 `;
@@ -3345,6 +4150,93 @@ const SHOP_PAINTS = Object.freeze([
   [0.86, 0.82, 0.74],
 ]);
 
+const OFFROAD_COURSES = Object.freeze([
+  // 0: Forest — Muddy Forest Bog & Water-Filled Rut Puddles
+  {
+    key: "forest_mud",
+    surfaceCode: 5.0,
+    trailCol: [0.22, 0.16, 0.11],
+    dirtRgb: [0.24, 0.16, 0.10],
+    roostRgb: [0.28, 0.19, 0.11],
+    splashRgb: [0.25, 0.17, 0.10],
+    bogRgb: [0.23, 0.16, 0.10],
+    spanMeters: 720.0,
+    speedMul: 0.56,
+    bogRate: 2.6,
+    dirtRate: 0.065,
+  },
+  // 1: Country — Rocky Foothill Climb & Terraced Boulder Crawl
+  {
+    key: "rocky_climb",
+    surfaceCode: 7.0,
+    trailCol: [0.50, 0.43, 0.36],
+    dirtRgb: [0.54, 0.38, 0.25],
+    roostRgb: [0.62, 0.48, 0.35],
+    splashRgb: [0.50, 0.35, 0.23],
+    bogRgb: [0.42, 0.29, 0.19],
+    spanMeters: 624.0,
+    speedMul: 0.48,
+    bogRate: 6.2,
+    dirtRate: 0.048,
+  },
+  // 2: Tropics — Jungle Laterite Mud & Monsoon Ford
+  {
+    key: "jungle_mud",
+    surfaceCode: 5.0,
+    trailCol: [0.30, 0.19, 0.11],
+    dirtRgb: [0.36, 0.21, 0.11],
+    roostRgb: [0.40, 0.24, 0.12],
+    splashRgb: [0.36, 0.21, 0.11],
+    bogRgb: [0.32, 0.19, 0.10],
+    spanMeters: 720.0,
+    speedMul: 0.58,
+    bogRate: 2.2,
+    dirtRate: 0.072,
+  },
+  // 3: Coast — Beach Dunes & Tidal Sand Run
+  {
+    key: "beach_dunes",
+    surfaceCode: 6.0,
+    trailCol: [0.82, 0.72, 0.52],
+    dirtRgb: [0.76, 0.65, 0.44],
+    roostRgb: [0.86, 0.75, 0.54],
+    splashRgb: [0.74, 0.63, 0.43],
+    bogRgb: [0.42, 0.52, 0.50],
+    spanMeters: 744.0,
+    speedMul: 0.68,
+    bogRate: 4.0,
+    dirtRate: 0.054,
+  },
+  // 4: Urban — Backlot Dirt Track & Gravel Whoops
+  {
+    key: "backlot_whoops",
+    surfaceCode: 5.0,
+    trailCol: [0.35, 0.28, 0.21],
+    dirtRgb: [0.38, 0.30, 0.22],
+    roostRgb: [0.46, 0.37, 0.28],
+    splashRgb: [0.36, 0.28, 0.20],
+    bogRgb: [0.30, 0.23, 0.17],
+    spanMeters: 672.0,
+    speedMul: 0.62,
+    bogRate: 3.5,
+    dirtRate: 0.056,
+  },
+  // 5: City — Riverbank Rubble & Service Trail Scramble
+  {
+    key: "rubble_scramble",
+    surfaceCode: 7.0,
+    trailCol: [0.40, 0.39, 0.37],
+    dirtRgb: [0.38, 0.36, 0.33],
+    roostRgb: [0.48, 0.46, 0.42],
+    splashRgb: [0.35, 0.33, 0.30],
+    bogRgb: [0.28, 0.27, 0.25],
+    spanMeters: 624.0,
+    speedMul: 0.54,
+    bogRate: 4.4,
+    dirtRate: 0.050,
+  },
+]);
+
 const CHUNK_LEN = 12.0;
 const CHUNK_SEGS = 4;
 const N_CHUNKS = 30; // 360m road horizon (-36m behind to +324m ahead)
@@ -3357,8 +4249,9 @@ const MAX_INST_BATCH = 900;
 const MAX_TRAFFIC = 28;
 const TWO_LANE_PASS_CHANCE = 0.075; // 7.5% chance per encountered slower car on single-lane roads
 const MAX_RAIN = 320;
-const MAX_SPLASH = 44;
-const MAX_HAZARDS = 12;
+const MAX_SPLASH = 64;
+const MAX_HAZARDS = 18;
+const MAX_ROOST = 64;
 
 class RoadtripEngine {
   constructor(gl) {
@@ -3371,11 +4264,11 @@ class RoadtripEngine {
     ]);
     this.progRoad = createProgram(gl, ROAD_VS, ROAD_FS, [
       "uViewProj", "uCamPos", "uSunDir", "uSunCol", "uAmbCol", "uFogCol",
-      "uEnvParams", "uJeepLightPos", "uJeepLightDir", "uHeadlightStrength", "uPlaneShadow",
+      "uEnvParams", "uJeepLightPos", "uJeepLightDir", "uHeadlightStrength", "uPlaneShadow", "uOffroadType",
     ]);
     this.progInst = createProgram(gl, INST_VS, INST_FS, [
       "uViewProj", "uCockpitVP", "uTime", "uCamPos", "uSunDir", "uSunCol",
-      "uAmbCol", "uFogCol", "uEnvParams", "uJeepColor",
+      "uAmbCol", "uFogCol", "uEnvParams", "uJeepColor", "uJeepDirt",
       "uJeepLightPos", "uJeepLightDir", "uHeadlightStrength", "uCockpitState", "uDashReadout",
     ]);
     this.progMirror = createProgram(gl, MIRROR_VS, MIRROR_FS, [
@@ -3645,7 +4538,7 @@ class RoadtripEngine {
     this.lookTargetYaw = 0.0;
     this.lookTargetPitch = 0.0;
 
-    // Windshield Wipers & Pooled Splash Droplets
+    // Windshield Wipers & Pooled Splash Droplets (clear rain or tinted off-road mud/sand splatter)
     this.wiperAngle = 0.06;
     this.wiperPhase = 0.0;
     this.wiperBonusSweeps = 0;
@@ -3654,20 +4547,53 @@ class RoadtripEngine {
     this.splashY = new Float32Array(MAX_SPLASH);
     this.splashSize = new Float32Array(MAX_SPLASH);
     this.splashAlpha = new Float32Array(MAX_SPLASH);
+    this.splashColor = new Float32Array(MAX_SPLASH * 3);
+    this.splashColor.fill(1.0);
 
     // Modular 3D Rain Box Seeds
     this.rainSeeds = new Float32Array(MAX_RAIN * 4);
     rseed(777);
     for (let i = 0; i < MAX_RAIN * 4; i++) this.rainSeeds[i] = rnd();
 
-    // Road Hazards Pool (Potholes & Puddles)
+    // Road & Off-Road Hazards Pool (1=pothole, 2=puddle, 8=off-road bog hole / tidal sand puddle)
     this.hazActive = new Uint8Array(MAX_HAZARDS);
-    this.hazType = new Uint8Array(MAX_HAZARDS); // 1=pothole, 2=puddle
+    this.hazType = new Uint8Array(MAX_HAZARDS);
     this.hazTriggered = new Uint8Array(MAX_HAZARDS);
     this.hazS = new Float64Array(MAX_HAZARDS);
     this.hazU = new Float32Array(MAX_HAZARDS);
+    this.hazYOff = new Float32Array(MAX_HAZARDS);
     this.hazRadius = new Float32Array(MAX_HAZARDS);
+    this.hazTint = new Float32Array(MAX_HAZARDS * 3);
+    this.hazTint.fill(1.0);
     this.puddleSpawnTimer = 6.0;
+
+    // Off-Road Excursion Scheduler, 3D Trail State, Fender Roost Pool & Hood/Fender Grime
+    this.jeepDirt = new Float32Array([0.24, 0.16, 0.10, 0.0]);
+    this.offroadIntervalMin = 5.0;
+    this.offroadTimer = 300.0 * rr(0.88, 1.12);
+    this.offroadState = 0; // 0=highway, 1=turning_off, 2=trail_wheeling, 3=merging_back
+    this._pendingManualOffroad = false;
+    this._offroadExitRequested = false;
+    this.offroadCourse = 0;
+    this.offroadStartS = -99999.0;
+    this.offroadEndS = -99999.0;
+    this.offroadBogTimer = 1.2;
+    this.offroadYOffset = 0.0;
+    this.offroadSplashJolt = 0.0;
+    this.roostCursor = 0;
+    this.roostSpawnAcc = 0.0;
+    this.roostActive = new Uint8Array(MAX_ROOST);
+    this.roostX = new Float32Array(MAX_ROOST);
+    this.roostY = new Float32Array(MAX_ROOST);
+    this.roostZ = new Float32Array(MAX_ROOST);
+    this.roostVx = new Float32Array(MAX_ROOST);
+    this.roostVy = new Float32Array(MAX_ROOST);
+    this.roostVz = new Float32Array(MAX_ROOST);
+    this.roostSize = new Float32Array(MAX_ROOST);
+    this.roostAngle = new Float32Array(MAX_ROOST);
+    this.roostLife = new Float32Array(MAX_ROOST);
+    this.roostMaxLife = new Float32Array(MAX_ROOST);
+    this.roostColor = new Float32Array(MAX_ROOST * 3);
 
     // "Hero Script" Director State Machine (45-120s cooldown)
     this.heroCooldown = 48.0;
@@ -3883,6 +4809,231 @@ class RoadtripEngine {
     return this._coastWeightAt(this.camS);
   }
 
+  isOffroadActive() {
+    return (
+      ((this.offroadState === 1 || this.offroadState === 2) && !this._offroadExitRequested) ||
+      Boolean(this._pendingManualOffroad)
+    );
+  }
+
+  _offroadEnvelopeAt(s) {
+    if (this.offroadEndS <= this.offroadStartS || s <= this.offroadStartS || s >= this.offroadEndS) {
+      return 0.0;
+    }
+    return (
+      sstep(this.offroadStartS, this.offroadStartS + 36.0, s) *
+      (1.0 - sstep(this.offroadEndS - 42.0, this.offroadEndS, s))
+    );
+  }
+
+  _trailCenterUAt(s, hw) {
+    const env = this._offroadEnvelopeAt(s);
+    const ds = max(0.0, s - this.offroadStartS);
+    const wander = 14.2 + 4.2 * sin(ds * 0.027) + 2.3 * cos(ds * 0.046 + 0.7);
+    return hw + mix(2.2, wander, env);
+  }
+
+  _trailElevationAt(s, courseIdx, env) {
+    if (env <= 0.0005) return 0.0;
+    const ds = max(0.0, s - this.offroadStartS);
+    let rawDy = 0.0;
+    if (courseIdx === 0) {
+      // Forest: sunken muddy bog bowls & tree-root humps
+      rawDy = -0.72 - 0.55 * (0.5 + 0.5 * sin(ds * 0.085)) + 0.28 * sin(ds * 0.24);
+    } else if (courseIdx === 1) {
+      // Country: high stepped rocky foothill ridge climb (+1.2m .. +6.1m)
+      const span = max(120.0, this.offroadEndS - this.offroadStartS);
+      const ridge = 4.5 * sin(clamp(ds / span, 0.0, 1.0) * PI);
+      const ledge = 1.12 * sin(ds * 0.055) + 0.42 * sin(ds * 0.19 + sin(ds * 0.19) * 0.65);
+      rawDy = 0.55 + ridge + ledge;
+    } else if (courseIdx === 2) {
+      // Tropics: undulating jungle monsoon gully & clay banks
+      rawDy = -0.50 + 1.05 * sin(ds * 0.062) - 0.60 * pow(0.5 + 0.5 * cos(ds * 0.115), 2.0);
+    } else if (courseIdx === 3) {
+      // Coast: sweeping golden beach sand dunes above tidal surf (+0.3m .. +3.9m)
+      rawDy = 1.35 + 1.80 * sin(ds * 0.048) + 0.82 * cos(ds * 0.094 + 0.5);
+    } else if (courseIdx === 4) {
+      // Urban: rhythmic backlot dirt whoops & tabletop berms
+      rawDy = 0.25 + 0.72 * sin(ds * 0.135) + 0.44 * cos(ds * 0.058);
+    } else {
+      // City: chunky riverbank rubble & terraced scramble
+      rawDy = 0.52 + 1.22 * sin(ds * 0.066) + 0.36 * sin(ds * 0.22);
+    }
+    return rawDy * env;
+  }
+
+  _groundDyAt(s, u, hw) {
+    const hAmp = this._getHillAmpAt(s);
+    const coastW = this._coastWeightAt(s);
+    const shW = hw + 1.55;
+    const vergeW = hw + 5.2;
+    const midW = hw + 28.0;
+    const farW = 148.0;
+
+    if (u < 0.0) {
+      const au = -u;
+      const hillL = (fbm2(s * 0.018 + 3.1, 1.7, 2) - 0.32) * 18.0 * hAmp;
+      const dy3 = -0.06;
+      const dy2 = -0.38;
+      const dy1 = hillL * 0.55 + coastW * 11.5;
+      const dy0 = hillL * 1.45 + coastW * 22.0;
+      if (au <= shW) return dy3;
+      if (au <= vergeW) return mix(dy3, dy2, (au - shW) / max(0.2, vergeW - shW));
+      if (au <= midW) return mix(dy2, dy1, (au - vergeW) / max(0.5, midW - vergeW));
+      return mix(dy1, dy0, clamp((au - midW) / max(1.0, farW - midW), 0.0, 1.0));
+    }
+
+    const hillR = (fbm2(s * 0.018 + 19.4, 8.3, 2) - 0.32) * 18.0 * hAmp;
+    const offEnv = this._offroadEnvelopeAt(s);
+    const hasTrail = offEnv > 0.002;
+    const trailBlend = hasTrail ? sstep(0.0, 0.16, offEnv) : 0.0;
+    const trailU = hasTrail ? this._trailCenterUAt(s, hw) : vergeW;
+    const trailDy = hasTrail ? this._trailElevationAt(s, this.offroadCourse, offEnv) : 0.0;
+
+    const u7 = shW;
+    const dy7 = -0.06;
+    const dy8Norm = coastW > 0.45 ? -3.4 : -0.38;
+    const u8 = hasTrail ? mix(vergeW, trailU - 3.6, trailBlend) : vergeW;
+    const dy8 = hasTrail ? mix(dy8Norm, trailDy + 0.12 * offEnv, trailBlend) : dy8Norm;
+    const dy9Norm = coastW > 0.35 ? -3.4 : hillR * 0.55;
+    const u9 = hasTrail ? mix(midW, trailU + 3.6, trailBlend) : midW;
+    const dy9 = hasTrail
+      ? mix(dy9Norm, trailDy + (coastW > 0.35 ? -0.35 : 0.16) * offEnv, trailBlend)
+      : dy9Norm;
+    const u10 = farW;
+    const dy10 = coastW > 0.35 ? -3.4 : hillR * 1.45;
+
+    if (u <= u7) return dy7;
+    if (u <= u8) return mix(dy7, dy8, (u - u7) / max(0.2, u8 - u7));
+    if (u <= u9) return mix(dy8, dy9, (u - u8) / max(0.2, u9 - u8));
+    return mix(dy9, dy10, clamp((u - u9) / max(1.0, u10 - u9), 0.0, 1.0));
+  }
+
+  _beginOffroadAt(startS, detailScale = 1.0) {
+    this._evalBiomeAtS(startS + 60.0, this.spatialBiomeTmp);
+    const bm = this.spatialBiomeTmp[2] > 0.5 ? (this.spatialBiomeTmp[1] | 0) : (this.spatialBiomeTmp[0] | 0);
+    this.offroadCourse = clamp(bm, 0, 5);
+    const course = OFFROAD_COURSES[this.offroadCourse];
+
+    // Keep the entire off-road excursion inside the bridge-free land corridor ([768 .. 960+504], >=56m pre-bridge buffer)
+    const mStart = ((startS % 960.0) + 960.0) % 960.0;
+    const distToBridge = mStart < 504.0 ? 504.0 - mStart : 960.0 - mStart + 504.0;
+    const safeSpan = min(course.spanMeters, max(192.0, floor(distToBridge / CHUNK_LEN) * CHUNK_LEN));
+
+    this.offroadStartS = startS;
+    this.offroadEndS = startS + safeSpan;
+    this.offroadState = 1;
+    this._pendingManualOffroad = false;
+    this._offroadExitRequested = false;
+    this.offroadBogTimer = 0.85;
+    this.passingState = 0;
+    this.maintainPassSpeedOnMerge = false;
+    this.preMergeSignalTimer = 0.0;
+    this.blinkerDir = 1;
+    this._rebuildAllChunks(detailScale);
+  }
+
+  _endOffroadSoon(detailScale = 1.0) {
+    this._pendingManualOffroad = false;
+    if (this.offroadState === 0) return;
+    this._offroadExitRequested = true;
+    if (this.camS < this.offroadStartS - 4.0) {
+      this.offroadStartS = -99999.0;
+      this.offroadEndS = -99999.0;
+      this.offroadState = 0;
+      this._offroadExitRequested = false;
+      this.blinkerDir = 0;
+      this.offroadTimer = this.offroadIntervalMin * 60.0 * rr(0.88, 1.12);
+      this._rebuildAllChunks(detailScale);
+      return;
+    }
+    const targetEnd = max(
+      this.offroadStartS + 84.0,
+      ceil((this.camS + 48.0) / CHUNK_LEN) * CHUNK_LEN
+    );
+    if (targetEnd < this.offroadEndS) {
+      this.offroadEndS = targetEnd;
+      this._rebuildAllChunks(detailScale);
+    }
+  }
+
+  _remapActiveOffroadToCurrentBiome(oldHw) {
+    if (this.offroadState === 0) return;
+    this._evalBiomeAtS(max(this.camS, this.offroadStartS + 30.0), this.spatialBiomeTmp);
+    const bm = this.spatialBiomeTmp[2] > 0.5 ? (this.spatialBiomeTmp[1] | 0) : (this.spatialBiomeTmp[0] | 0);
+    this.offroadCourse = clamp(bm, 0, 5);
+    const course = OFFROAD_COURSES[this.offroadCourse];
+
+    const lbCam = this._laneBlendAt(this.camS);
+    const newHw = this._roadHalfWidthFromBlend(lbCam);
+    if (this.offroadState === 1 && this.camS < this.offroadStartS - 4.0) {
+      const lane0U = this._evalLaneCenterU(lbCam, 1, 0);
+      this.driverLaneIdx = 0;
+      this.driverFromLaneIdx = 0;
+      this.driverTargetLaneIdx = 0;
+      this.driverLaneU = lane0U;
+      this.driverFromU = lane0U;
+      this.driverTargetU = lane0U;
+      this.offroadYOffset = 0.0;
+    } else {
+      const oldTrailU = this._trailCenterUAt(this.camS, oldHw);
+      const newTrailU = this._trailCenterUAt(this.camS, newHw);
+      const dU = newTrailU - oldTrailU;
+      this.driverLaneU += dU;
+      this.driverFromU += dU;
+      this.driverTargetU += dU;
+      const offEnv = this._offroadEnvelopeAt(this.camS);
+      const offShoulderW = sstep(newHw + 0.4, newHw + 3.8, this.driverLaneU);
+      this.offroadYOffset = this._trailElevationAt(this.camS, this.offroadCourse, offEnv) * offShoulderW;
+    }
+
+    for (let i = 0; i < MAX_HAZARDS; i++) {
+      if (!this.hazActive[i] || this.hazType[i] !== 8) continue;
+      const bogS = this.hazS[i];
+      const bogEnv = this._offroadEnvelopeAt(bogS);
+      const bogHw = this._roadHalfWidthFromBlend(this._laneBlendAt(bogS));
+      this.hazU[i] = this._trailCenterUAt(bogS, bogHw);
+      this.hazYOff[i] = this._trailElevationAt(bogS, this.offroadCourse, bogEnv) + 0.065;
+      this.hazTint[i * 3] = course.bogRgb[0];
+      this.hazTint[i * 3 + 1] = course.bogRgb[1];
+      this.hazTint[i * 3 + 2] = course.bogRgb[2];
+    }
+  }
+
+  triggerOffroadToggle(detailScale = 1.0) {
+    if ((this.offroadState === 1 || this.offroadState === 2) && !this._offroadExitRequested) {
+      this._endOffroadSoon(detailScale);
+      return false;
+    }
+    if (this._pendingManualOffroad) {
+      this._pendingManualOffroad = false;
+      if (this.offroadState === 0 && this.passingState === 0) {
+        this.blinkerDir = 0;
+      }
+      return false;
+    }
+    const lbNow = this._laneBlendAt(this.camS);
+    const lane0U = this._evalLaneCenterU(lbNow, 1, 0);
+    const candStart = ceil((this.camS + 36.0) / CHUNK_LEN) * CHUNK_LEN;
+    const m = ((candStart % 960.0) + 960.0) % 960.0;
+    const canStartImmediately =
+      this.offroadState === 0 &&
+      this.passingState === 0 &&
+      this.policeStage !== 1 &&
+      this.driverLaneIdx === 0 &&
+      abs(this.driverLaneU - lane0U) < 0.65 &&
+      (m >= 768.0 || m <= 312.0) &&
+      this._isJeepPocketClear(1, 0, lbNow, -10.0, 15.0);
+
+    if (canStartImmediately) {
+      this._beginOffroadAt(candStart, detailScale);
+      return true;
+    }
+    // Queue safely so active overtakes / police chases / multi-lane right-merges / bridge crossings complete first
+    this._pendingManualOffroad = true;
+    return true;
+  }
+
   _buildChunkAtSlot(slotIdx, chunkStartS, detailScale) {
     const gl = this.gl;
     const vBuf = this.roadVertScratch;
@@ -3907,6 +5058,16 @@ class RoadtripEngine {
       const br = this._bridgeFactor(s);
       const wrappedS = ((s % 900.0) + 900.0) % 900.0;
 
+      const offEnv = br < 0.2 ? this._offroadEnvelopeAt(s) : 0.0;
+      const hasTrail = offEnv > 0.002;
+      const trailBlend = hasTrail ? sstep(0.0, 0.16, offEnv) : 0.0;
+      const trailU = hasTrail ? this._trailCenterUAt(s, hw) : vergeW;
+      const trailDy = hasTrail ? this._trailElevationAt(s, this.offroadCourse, offEnv) : 0.0;
+      const trailDyNext = hasTrail
+        ? this._trailElevationAt(s + 1.0, this.offroadCourse, this._offroadEnvelopeAt(s + 1.0))
+        : 0.0;
+      const course = OFFROAD_COURSES[this.offroadCourse];
+
       // 11 lateral columns: [-far, -mid, -verge, -sh, -hw, 0, +hw, +sh, +verge, +mid, +far]
       for (let k = 0; k < ROAD_COLS; k++) {
         let u = 0;
@@ -3916,6 +5077,8 @@ class RoadtripEngine {
         let cg = this.activeGroundNear[1];
         let cb = this.activeGroundNear[2];
         let nx = 0, ny = 1, nz = 0;
+        let metaU = 0;
+        let useCustomMetaU = false;
 
         const hillL = (fbm2(s * 0.018 + 3.1, 1.7, 2) - 0.32) * 18.0 * hAmp;
         const hillR = (fbm2(s * 0.018 + 19.4, 8.3, 2) - 0.32) * 18.0 * hAmp;
@@ -3985,29 +5148,52 @@ class RoadtripEngine {
           cg = this.activeShoulder[1];
           cb = this.activeShoulder[2];
         } else if (k === 8) {
-          u = vergeW;
-          if (br > 0.35 || coastW > 0.45) {
-            dy = br > 0.35 ? -10.2 : -3.4;
-            code = -1.0;
-            cr = this.activeWater[0];
-            cg = this.activeWater[1];
-            cb = this.activeWater[2];
+          const dyNorm = br > 0.35 || coastW > 0.45 ? (br > 0.35 ? -10.2 : -3.4) : -0.38;
+          if (hasTrail) {
+            u = mix(vergeW, trailU - 3.6, trailBlend);
+            dy = mix(dyNorm, trailDy + 0.12 * offEnv, trailBlend);
+            code = course.surfaceCode;
+            cr = course.trailCol[0];
+            cg = course.trailCol[1];
+            cb = course.trailCol[2];
+            nz = (trailDy - trailDyNext) * 0.85;
+            metaU = 3.6;
+            useCustomMetaU = true;
           } else {
-            dy = -0.38;
+            u = vergeW;
+            dy = dyNorm;
+            if (br > 0.35 || coastW > 0.45) {
+              code = -1.0;
+              cr = this.activeWater[0];
+              cg = this.activeWater[1];
+              cb = this.activeWater[2];
+            }
           }
         } else if (k === 9) {
-          u = midW;
-          if (br > 0.35 || coastW > 0.35) {
-            dy = br > 0.35 ? -10.2 : -3.4;
-            code = -1.0;
-            cr = this.activeWater[0];
-            cg = this.activeWater[1];
-            cb = this.activeWater[2];
+          const dyNorm = br > 0.35 || coastW > 0.35 ? (br > 0.35 ? -10.2 : -3.4) : hillR * 0.55;
+          if (hasTrail) {
+            u = mix(midW, trailU + 3.6, trailBlend);
+            dy = mix(dyNorm, trailDy + (coastW > 0.35 ? -0.35 : 0.16) * offEnv, trailBlend);
+            code = course.surfaceCode;
+            cr = course.trailCol[0];
+            cg = course.trailCol[1];
+            cb = course.trailCol[2];
+            nz = (trailDy - trailDyNext) * 0.85;
+            metaU = -3.6;
+            useCustomMetaU = true;
           } else {
-            dy = hillR * 0.55;
-            cr = mix(this.activeGroundNear[0], this.activeGroundFar[0], 0.5);
-            cg = mix(this.activeGroundNear[1], this.activeGroundFar[1], 0.5);
-            cb = mix(this.activeGroundNear[2], this.activeGroundFar[2], 0.5);
+            u = midW;
+            dy = dyNorm;
+            if (br > 0.35 || coastW > 0.35) {
+              code = -1.0;
+              cr = this.activeWater[0];
+              cg = this.activeWater[1];
+              cb = this.activeWater[2];
+            } else {
+              cr = mix(this.activeGroundNear[0], this.activeGroundFar[0], 0.5);
+              cg = mix(this.activeGroundNear[1], this.activeGroundFar[1], 0.5);
+              cb = mix(this.activeGroundNear[2], this.activeGroundFar[2], 0.5);
+            }
           }
         } else {
           u = farW;
@@ -4023,6 +5209,10 @@ class RoadtripEngine {
             cg = this.activeGroundFar[1];
             cb = this.activeGroundFar[2];
           }
+          if (hasTrail) {
+            metaU = -farW;
+            useCustomMetaU = true;
+          }
         }
 
         const nl = hypot(nx, ny, nz) || 1;
@@ -4035,7 +5225,7 @@ class RoadtripEngine {
         vBuf[ptr++] = cr;
         vBuf[ptr++] = cg;
         vBuf[ptr++] = cb;
-        vBuf[ptr++] = u;
+        vBuf[ptr++] = useCustomMetaU ? metaU : u;
         vBuf[ptr++] = wrappedS;
         vBuf[ptr++] = code;
       }
@@ -4112,103 +5302,325 @@ class RoadtripEngine {
       }
     }
 
+    // Off-road trail corridor state for this chunk
+    const hasOffroadWindow = this.offroadEndS > this.offroadStartS;
+    const offEnvMid = hasOffroadWindow ? this._offroadEnvelopeAt(sMid) : 0.0;
+    const trailUMid = offEnvMid > 0.002 ? this._trailCenterUAt(sMid, hw) : hw + 5.2;
+    const trailDyMid = offEnvMid > 0.002 ? this._trailElevationAt(sMid, this.offroadCourse, offEnvMid) : 0.0;
+    const inTurnOffGap =
+      hasOffroadWindow &&
+      ((chunkStartS >= this.offroadStartS - 14.0 && chunkStartS <= this.offroadStartS + 38.0) ||
+        (chunkStartS >= this.offroadEndS - 44.0 && chunkStartS <= this.offroadEndS + 14.0));
+    const clearRightTrail = (candU) => {
+      if (offEnvMid <= 0.005 || candU <= 0.0 || abs(candU - trailUMid) >= 4.5) return candU;
+      if (candU < trailUMid && trailUMid - 4.8 > hw + 2.4) return trailUMid - rr(4.7, 5.8);
+      return trailUMid + rr(4.7, 9.6);
+    };
+
+    // Trailhead entrance marker posts right where the dirt turn-off diverges from the shoulder
+    if (
+      hasOffroadWindow &&
+      chunkStartS <= this.offroadStartS + 6.0 &&
+      chunkStartS + CHUNK_LEN > this.offroadStartS + 6.0
+    ) {
+      add(MESH.TRAIL_MARKER, this.offroadStartS + 3.5, hw + 2.35, -0.08, 1.05, 1.05, roadYaw - 0.32);
+      add(MESH.TRAIL_MARKER, this.offroadStartS + 9.5, hw + 6.30, -0.08, 1.05, 1.05, roadYaw - 0.22);
+    }
+
+    // Course-specific off-road trail obstacles, berms & crawl features
+    if (offEnvMid > 0.22) {
+      if (chunkIdx % 5 === 0) {
+        add(MESH.TRAIL_MARKER, sMid, trailUMid + 3.45, trailDyMid - 0.08, 0.96, 0.96, roadYaw);
+      }
+      if (this.offroadCourse === 0) {
+        // Forest Muddy Bog: sunken crawl-over logs, mossy bank trunks, ferns & bog boulders
+        if (chunkIdx % 2 === 0) {
+          add(
+            MESH.FALLEN_LOG,
+            sMid + rr(-2.5, 2.5),
+            trailUMid + rr(-0.55, 0.55),
+            trailDyMid - 0.16,
+            0.72,
+            0.52,
+            roadYaw + PI * 0.5 + rr(-0.22, 0.22),
+            0.72, 0.66, 0.56
+          );
+        }
+        for (const bSide of [-1, 1]) {
+          const sP = chunkStartS + rr(1.5, 10.5);
+          const envP = this._offroadEnvelopeAt(sP);
+          const uCenterP = this._trailCenterUAt(sP, hw);
+          const dyP = this._trailElevationAt(sP, 0, envP);
+          if (rnd() < 0.55) {
+            add(MESH.FERN_BUSH, sP, uCenterP + bSide * rr(2.7, 4.2), dyP - 0.20, rr(0.95, 1.45), 1.0, rr(0, TAU));
+          } else {
+            add(MESH.FALLEN_LOG, sP, uCenterP + bSide * rr(3.2, 4.8), dyP - 0.10, rr(0.85, 1.25), rr(0.8, 1.1), roadYaw + rr(-0.4, 0.4));
+          }
+        }
+      } else if (this.offroadCourse === 1) {
+        // Country Rocky Foothill Climb: terraced drive-over rock slabs & flanking canyon boulders
+        add(
+          MESH.ROCK_SLAB,
+          sMid + rr(-2.8, 2.8),
+          trailUMid + rr(-0.75, 0.75),
+          trailDyMid - 0.11,
+          rr(1.05, 1.42),
+          rr(0.55, 0.85),
+          roadYaw + rr(-0.35, 0.35),
+          1.05, 0.94, 0.82
+        );
+        for (const bSide of [-1, 1]) {
+          const sP = chunkStartS + rr(1.5, 10.5);
+          const envP = this._offroadEnvelopeAt(sP);
+          const uCenterP = this._trailCenterUAt(sP, hw);
+          const dyP = this._trailElevationAt(sP, 1, envP);
+          add(
+            rnd() < 0.5 ? MESH.BOULDER : MESH.ROCK_SLAB,
+            sP,
+            uCenterP + bSide * rr(2.9, 5.2),
+            dyP - 0.15,
+            rr(1.15, 2.10),
+            rr(0.95, 1.55),
+            rr(0, TAU),
+            1.04, 0.92, 0.78
+          );
+        }
+      } else if (this.offroadCourse === 2) {
+        // Tropics Jungle Mud Washout: volcanic crawl ledges, leaning palms & giant ferns
+        if (chunkIdx % 2 === 0) {
+          add(
+            MESH.ROCK_SLAB,
+            sMid + rr(-2.2, 2.2),
+            trailUMid + rr(-0.6, 0.6),
+            trailDyMid - 0.12,
+            rr(0.95, 1.25),
+            0.55,
+            roadYaw + rr(-0.3, 0.3),
+            0.62, 0.58, 0.54
+          );
+        }
+        for (const bSide of [-1, 1]) {
+          const sP = chunkStartS + rr(1.2, 10.8);
+          const envP = this._offroadEnvelopeAt(sP);
+          const uCenterP = this._trailCenterUAt(sP, hw);
+          const dyP = this._trailElevationAt(sP, 2, envP);
+          if (rnd() < 0.6) {
+            add(MESH.FERN_BUSH, sP, uCenterP + bSide * rr(2.6, 4.3), dyP - 0.22, rr(1.15, 1.85), 1.0, rr(0, TAU));
+          } else {
+            add(MESH.PALM_TREE, sP, uCenterP + bSide * rr(3.5, 5.5), dyP - 0.25, rr(0.9, 1.3), 1.0, rr(0, TAU));
+          }
+        }
+      } else if (this.offroadCourse === 3) {
+        // Coast Beach Dunes & Sand: sun-bleached driftwood logs, sandstone outcrops & dune scrub
+        for (const bSide of [-1, 1]) {
+          const sP = chunkStartS + rr(1.5, 10.5);
+          const envP = this._offroadEnvelopeAt(sP);
+          const uCenterP = this._trailCenterUAt(sP, hw);
+          const dyP = this._trailElevationAt(sP, 3, envP);
+          const rPick = rnd();
+          if (rPick < 0.44) {
+            add(
+              MESH.FALLEN_LOG,
+              sP,
+              uCenterP + bSide * rr(2.7, 4.6),
+              dyP - 0.14,
+              rr(0.85, 1.25),
+              rr(0.75, 1.0),
+              rr(0, TAU),
+              1.34, 1.26, 1.12
+            );
+          } else if (rPick < 0.76) {
+            add(
+              MESH.FERN_BUSH,
+              sP,
+              uCenterP + bSide * rr(2.5, 4.4),
+              dyP - 0.24,
+              rr(0.75, 1.15),
+              0.85,
+              rr(0, TAU),
+              0.92, 0.96, 0.62
+            );
+          } else {
+            add(
+              MESH.BOULDER,
+              sP,
+              uCenterP + bSide * rr(2.9, 4.8),
+              dyP - 0.18,
+              rr(0.85, 1.45),
+              rr(0.7, 1.05),
+              rr(0, TAU),
+              1.14, 1.02, 0.80
+            );
+          }
+        }
+      } else if (this.offroadCourse === 4) {
+        // Urban Backlot Dirt Whoops: tabletop dirt ramps & excavated berm mounds
+        if (chunkIdx % 2 === 0) {
+          add(
+            MESH.ROCK_SLAB,
+            sMid,
+            trailUMid + rr(-0.4, 0.4),
+            trailDyMid - 0.13,
+            1.32,
+            0.48,
+            roadYaw,
+            0.74, 0.58, 0.42
+          );
+        }
+        for (const bSide of [-1, 1]) {
+          const sP = chunkStartS + rr(2.0, 10.0);
+          const envP = this._offroadEnvelopeAt(sP);
+          const uCenterP = this._trailCenterUAt(sP, hw);
+          const dyP = this._trailElevationAt(sP, 4, envP);
+          add(
+            MESH.BOULDER,
+            sP,
+            uCenterP + bSide * rr(2.9, 4.7),
+            dyP - 0.18,
+            rr(1.0, 1.6),
+            rr(0.55, 0.85),
+            rr(0, TAU),
+            0.66, 0.52, 0.38
+          );
+        }
+      } else {
+        // City Riverbank Rubble Scramble: fractured concrete slabs & rip-rap boulders
+        add(
+          MESH.ROCK_SLAB,
+          sMid + rr(-2.4, 2.4),
+          trailUMid + rr(-0.65, 0.65),
+          trailDyMid - 0.11,
+          rr(1.0, 1.35),
+          rr(0.52, 0.78),
+          roadYaw + rr(-0.3, 0.3),
+          0.86, 0.86, 0.88
+        );
+        for (const bSide of [-1, 1]) {
+          const sP = chunkStartS + rr(1.8, 10.2);
+          const envP = this._offroadEnvelopeAt(sP);
+          const uCenterP = this._trailCenterUAt(sP, hw);
+          const dyP = this._trailElevationAt(sP, 5, envP);
+          add(
+            MESH.BOULDER,
+            sP,
+            uCenterP + bSide * rr(2.8, 4.8),
+            dyP - 0.16,
+            rr(0.95, 1.65),
+            rr(0.75, 1.15),
+            rr(0, TAU),
+            0.78, 0.80, 0.82
+          );
+        }
+      }
+    }
+
     // Choose biome spatially at chunk sMid across transition cross-fades
     this._evalBiomeAtS(sMid, this.spatialBiomeTmp);
     const chunkB0 = this.spatialBiomeTmp[0] | 0;
     const chunkB1 = this.spatialBiomeTmp[1] | 0;
     const chunkBBlend = this.spatialBiomeTmp[2];
-    const chunkHillAmp = this._getHillAmpAt(sMid);
     const pickBiome = () => (rnd() < chunkBBlend ? chunkB1 : chunkB0);
     const propBudget = Math.max(4, Math.floor(16 * detailScale));
 
-    // Shoulder linear infrastructure per biome
+    // Shoulder linear infrastructure per biome (leaving clean openings at off-road turn-off & re-entry)
     const bMain = pickBiome();
     if (bMain === 0 || bMain === 3) {
-      // Guardrails on coastal edge or winding forest curves
       if (bMain === 3) {
-        add(MESH.GUARDRAIL, chunkStartS + 3.0, hw + 1.15, 0.0, 1.0, 1.0, roadYaw);
-        add(MESH.GUARDRAIL, chunkStartS + 9.0, hw + 1.15, 0.0, 1.0, 1.0, roadYaw);
+        if (!inTurnOffGap) {
+          add(MESH.GUARDRAIL, chunkStartS + 3.0, hw + 1.15, 0.0, 1.0, 1.0, roadYaw);
+          add(MESH.GUARDRAIL, chunkStartS + 9.0, hw + 1.15, 0.0, 1.0, 1.0, roadYaw);
+        }
       } else if (chunkIdx % 2 === 0) {
         const side = chunkIdx % 4 === 0 ? -1 : 1;
-        add(MESH.GUARDRAIL, chunkStartS + 3.0, side * (hw + 1.15), 0.0, 1.0, 1.0, roadYaw + (side < 0 ? PI : 0));
+        if (!(side > 0 && inTurnOffGap)) {
+          add(MESH.GUARDRAIL, chunkStartS + 3.0, side * (hw + 1.15), 0.0, 1.0, 1.0, roadYaw + (side < 0 ? PI : 0));
+        }
       }
     } else if (bMain === 1) {
-      // Country wooden split-rail fences along shoulders
       for (const side of [-1, 1]) {
+        if (side > 0 && (inTurnOffGap || offEnvMid > 0.02)) continue;
         add(MESH.FENCE_SEG, chunkStartS + 2.0, side * (hw + 3.4), -0.25, 1.0, 1.0, roadYaw);
         add(MESH.FENCE_SEG, chunkStartS + 6.0, side * (hw + 3.4), -0.25, 1.0, 1.0, roadYaw);
         add(MESH.FENCE_SEG, chunkStartS + 10.0, side * (hw + 3.4), -0.25, 1.0, 1.0, roadYaw);
       }
     } else if (bMain === 4 || bMain === 5) {
-      // Streetlights & utility poles in Urban / Big City
       if (chunkIdx % 2 === 0) {
-        add(MESH.STREETLIGHT, sMid, hw + 1.65, -0.1, 1.0, 1.0, roadYaw);
+        if (!inTurnOffGap) {
+          add(MESH.STREETLIGHT, sMid, hw + 1.65, -0.1, 1.0, 1.0, roadYaw);
+        }
         add(MESH.STREETLIGHT, sMid, -(hw + 1.65), -0.1, 1.0, 1.0, roadYaw + PI);
-      } else if (bMain === 4) {
+      } else if (bMain === 4 && !inTurnOffGap && offEnvMid < 0.05) {
         add(MESH.UTILITY_POLE, sMid, hw + 3.2, -0.2, 1.0, 1.0, roadYaw);
       }
     }
 
-    // Biome-specific roadside scenery scatter
+    // Biome-specific roadside scenery scatter (keeping any active right-side off-road corridor clear)
     for (let i = 0; i < propBudget && count < MAX_PROPS_PER_CHUNK; i++) {
       const bm = pickBiome();
       const s = chunkStartS + rnd() * CHUNK_LEN;
       const side = rnd() < 0.5 ? -1 : 1;
 
       if (bm === 0) {
-        // Forest: dense pines, oaks, ferns, mossy boulders
-        const u = side * (hw + 4.8 + pow(rnd(), 1.35) * 58.0);
-        const hillLift = max(0, (abs(u) - (hw + 5.2)) * 0.14 * chunkHillAmp);
+        // Forest: dense pines, oaks, ferns, mossy boulders planted flush on exact terrain slope
+        const u = clearRightTrail(side * (hw + 4.8 + pow(rnd(), 1.35) * 58.0));
+        const gDy = this._groundDyAt(s, u, hw);
         const roll = rnd();
         if (roll < 0.56) {
           const g = rr(0.82, 1.18);
-          add(MESH.PINE_TREE, s, u, hillLift - 0.35, rr(0.85, 1.65), rr(0.9, 1.25), rr(0, TAU), g * 0.9, g, g * 0.92);
+          add(MESH.PINE_TREE, s, u, gDy - 0.32, rr(0.85, 1.65), rr(0.9, 1.25), rr(0, TAU), g * 0.9, g, g * 0.92);
         } else if (roll < 0.78) {
           const g = rr(0.85, 1.2);
-          add(MESH.OAK_TREE, s, u, hillLift - 0.35, rr(0.8, 1.45), rr(0.9, 1.15), rr(0, TAU), g, g * 1.05, g * 0.85);
+          add(MESH.OAK_TREE, s, u, gDy - 0.32, rr(0.8, 1.45), rr(0.9, 1.15), rr(0, TAU), g, g * 1.05, g * 0.85);
         } else if (roll < 0.90) {
-          add(MESH.FERN_BUSH, s, side * (hw + rr(3.5, 14.0)), -0.3, rr(0.8, 1.4), 1.0, rr(0, TAU));
+          const fu = clearRightTrail(side * (hw + rr(3.5, 14.0)));
+          add(MESH.FERN_BUSH, s, fu, this._groundDyAt(s, fu, hw) - 0.22, rr(0.8, 1.4), 1.0, rr(0, TAU));
         } else {
-          add(MESH.BOULDER, s, side * (hw + rr(4.2, 22.0)), -0.25, rr(0.7, 1.8), rr(0.7, 1.2), rr(0, TAU), 0.78, 0.88, 0.76);
+          const bu = clearRightTrail(side * (hw + rr(4.2, 22.0)));
+          add(MESH.BOULDER, s, bu, this._groundDyAt(s, bu, hw) - 0.20, rr(0.7, 1.8), rr(0.7, 1.2), rr(0, TAU), 0.78, 0.88, 0.76);
         }
       } else if (bm === 1) {
         // Country / Farmland: red barns, grain silos, animated wind turbines, scattered oaks
         if (i === 0 && chunkIdx % 6 === 0) {
-          const bSide = chunkIdx % 12 === 0 ? 1 : -1;
+          const bSide = offEnvMid > 0.05 ? -1 : chunkIdx % 12 === 0 ? 1 : -1;
           const bu = bSide * (hw + rr(18.0, 32.0));
-          add(MESH.RED_BARN, s, bu, 0.2, rr(0.95, 1.15), 1.0, roadYaw + (bSide > 0 ? -0.4 : 0.4));
-          add(MESH.GRAIN_SILO, s + 6.5, bu + bSide * 6.2, 0.2, 1.0, rr(0.95, 1.2), 0);
+          const barnY = this._groundDyAt(s, bu, hw) - 0.18;
+          add(MESH.RED_BARN, s, bu, barnY, rr(0.95, 1.15), 1.0, roadYaw + (bSide > 0 ? -0.4 : 0.4));
+          add(MESH.GRAIN_SILO, s + 6.5, bu + bSide * 6.2, this._groundDyAt(s + 6.5, bu + bSide * 6.2, hw) - 0.18, 1.0, rr(0.95, 1.2), 0);
         } else if (i === 1 && chunkIdx % 4 === 0) {
-          const tu = side * (hw + rr(36.0, 78.0));
-          const ty = 2.2 * chunkHillAmp;
+          const tu = clearRightTrail(side * (hw + rr(36.0, 78.0)));
+          const ty = this._groundDyAt(s, tu, hw) - 0.25;
           add(MESH.TURBINE_TOWER, s, tu, ty, 1.1, 1.0, roadYaw + 0.3);
           add(MESH.TURBINE_ROTOR, s, tu, ty, 1.1, 1.0, roadYaw + 0.3);
         } else if (rnd() < 0.25) {
-          const u = side * (hw + rr(9.0, 56.0));
-          add(MESH.OAK_TREE, s, u, 0.0, rr(0.85, 1.35), 1.0, rr(0, TAU), 1.08, 1.02, 0.82);
+          const u = clearRightTrail(side * (hw + rr(9.0, 56.0)));
+          add(MESH.OAK_TREE, s, u, this._groundDyAt(s, u, hw) - 0.28, rr(0.85, 1.35), 1.0, rr(0, TAU), 1.08, 1.02, 0.82);
         }
       } else if (bm === 2) {
         // Tropics: curved coconut palms, lush ferns, volcanic boulders
-        const u = side * (hw + 4.4 + pow(rnd(), 1.3) * 52.0);
+        const u = clearRightTrail(side * (hw + 4.4 + pow(rnd(), 1.3) * 52.0));
+        const gDy = this._groundDyAt(s, u, hw);
         const r = rnd();
         if (r < 0.52) {
-          add(MESH.PALM_TREE, s, u, -0.3, rr(0.85, 1.45), rr(0.9, 1.2), rr(0, TAU));
+          add(MESH.PALM_TREE, s, u, gDy - 0.28, rr(0.85, 1.45), rr(0.9, 1.2), rr(0, TAU));
         } else if (r < 0.86) {
-          add(MESH.FERN_BUSH, s, side * (hw + rr(3.2, 18.0)), -0.3, rr(1.0, 1.85), 1.0, rr(0, TAU));
+          const fu = clearRightTrail(side * (hw + rr(3.2, 18.0)));
+          add(MESH.FERN_BUSH, s, fu, this._groundDyAt(s, fu, hw) - 0.22, rr(1.0, 1.85), 1.0, rr(0, TAU));
         } else {
-          add(MESH.BOULDER, s, u, -0.2, rr(1.1, 2.6), rr(1.0, 1.8), rr(0, TAU), 0.52, 0.56, 0.50);
+          add(MESH.BOULDER, s, u, gDy - 0.18, rr(1.1, 2.6), rr(1.0, 1.8), rr(0, TAU), 0.52, 0.56, 0.50);
         }
       } else if (bm === 3) {
-        // Coast: towering layered cliffs on Left (-u), open ocean with sailboats & lighthouses on Right (+u)
+        // Coast: towering layered cliffs on Left (-u), open ocean with sailboats & lighthouses offshore (+u)
+        const minOceanU = offEnvMid > 0.02 ? trailUMid + 46.0 : hw + 28.0;
         if (i < 2) {
           add(MESH.CLIFF_WALL, chunkStartS + i * 6.0 + 3.0, -(hw + rr(9.5, 13.5)), -0.4, rr(1.0, 1.35), rr(0.95, 1.4), roadYaw + rr(-0.15, 0.15));
         } else if (i === 2 && chunkIdx % 14 === 0) {
-          const lhU = hw + rr(28.0, 46.0);
+          const lhU = max(minOceanU, hw + rr(28.0, 48.0));
           add(MESH.BOULDER, sMid, lhU, -3.6, 5.8, 2.4, rr(0, TAU), 0.55, 0.53, 0.50);
           const lhSlot = add(MESH.LIGHTHOUSE, sMid, lhU, -1.8, 1.1, 1.1, roadYaw);
           if (lhSlot >= 0) this.lighthouseSlot = lhSlot;
         } else if (i === 3 && chunkIdx % 4 === 0) {
-          add(MESH.SAILBOAT, s, hw + rr(32.0, 92.0), -3.45, rr(1.0, 1.6), 1.0, rr(0, TAU));
+          const sbU = max(minOceanU + 6.0, hw + rr(36.0, 102.0));
+          add(MESH.SAILBOAT, s, sbU, -3.45, rr(1.0, 1.6), 1.0, rr(0, TAU));
         } else if (rnd() < 0.35) {
           add(MESH.BOULDER, s, -(hw + rr(3.6, 7.5)), -0.25, rr(0.7, 1.6), 1.0, rr(0, TAU));
         }
@@ -4216,42 +5628,53 @@ class RoadtripEngine {
         // Urban / Suburbs: low-rise shops, billboards, sidewalk trees
         if (i < 2) {
           const sSide = i === 0 ? -1 : 1;
-          const paint = SHOP_PAINTS[(chunkIdx + i * 3) % SHOP_PAINTS.length];
-          add(
-            MESH.URBAN_SHOP,
-            sMid + rr(-1.5, 1.5),
-            sSide * (hw + rr(10.5, 14.5)),
-            -0.25,
-            rr(0.9, 1.18),
-            rr(0.85, 1.35),
-            roadYaw + (sSide > 0 ? -PI * 0.5 : PI * 0.5),
-            paint[0], paint[1], paint[2]
-          );
+          if (!(sSide > 0 && offEnvMid > 0.03)) {
+            const paint = SHOP_PAINTS[(chunkIdx + i * 3) % SHOP_PAINTS.length];
+            const su = sSide * (hw + rr(10.5, 14.5));
+            add(
+              MESH.URBAN_SHOP,
+              sMid + rr(-1.5, 1.5),
+              su,
+              this._groundDyAt(sMid, su, hw) - 0.25,
+              rr(0.9, 1.18),
+              rr(0.85, 1.35),
+              roadYaw + (sSide > 0 ? -PI * 0.5 : PI * 0.5),
+              paint[0], paint[1], paint[2]
+            );
+          }
         } else if (i === 2 && chunkIdx % 5 === 0) {
-          add(MESH.BILLBOARD, s, side * (hw + 8.5), -0.25, 1.0, 1.0, roadYaw + rr(-0.25, 0.25));
+          const bSide = offEnvMid > 0.03 ? -1 : side;
+          const bbu = bSide * (hw + 8.5);
+          add(MESH.BILLBOARD, s, bbu, this._groundDyAt(s, bbu, hw) - 0.25, 1.0, 1.0, roadYaw + rr(-0.25, 0.25));
         } else if (rnd() < 0.35) {
-          add(MESH.OAK_TREE, s, side * (hw + rr(4.8, 8.2)), -0.25, rr(0.65, 0.95), 1.0, rr(0, TAU));
+          const u = clearRightTrail(side * (hw + rr(4.8, 8.2)));
+          add(MESH.OAK_TREE, s, u, this._groundDyAt(s, u, hw) - 0.25, rr(0.65, 0.95), 1.0, rr(0, TAU));
         }
       } else {
         // Big City: towering skyscrapers with procedural night window grids & neon bands!
         if (i < 4) {
           const cSide = i % 2 === 0 ? -1 : 1;
           const row = i < 2 ? 0 : 1;
-          const bu = cSide * (hw + 12.5 + row * 16.5 + rr(-1.5, 2.5));
-          const hScale = rr(0.65, 1.65);
-          const tint = 0.78 + 0.28 * rnd();
-          add(
-            MESH.SKYSCRAPER,
-            chunkStartS + (i % 2) * 5.5 + 3.0,
-            bu,
-            -0.35,
-            rr(0.88, 1.18),
-            hScale,
-            roadYaw,
-            tint * 0.92, tint * 0.96, tint * 1.06
-          );
+          if (!(cSide > 0 && offEnvMid > 0.03 && row === 0)) {
+            const bu = clearRightTrail(cSide * (hw + 12.5 + row * 16.5 + rr(-1.5, 2.5)));
+            const bs = chunkStartS + (i % 2) * 5.5 + 3.0;
+            const hScale = rr(0.65, 1.65);
+            const tint = 0.78 + 0.28 * rnd();
+            add(
+              MESH.SKYSCRAPER,
+              bs,
+              bu,
+              this._groundDyAt(bs, bu, hw) - 0.35,
+              rr(0.88, 1.18),
+              hScale,
+              roadYaw,
+              tint * 0.92, tint * 0.96, tint * 1.06
+            );
+          }
         } else if (i === 4 && chunkIdx % 6 === 0) {
-          add(MESH.BILLBOARD, s, side * (hw + 7.2), -0.25, 1.1, 1.1, roadYaw);
+          const bSide = offEnvMid > 0.03 ? -1 : side;
+          const bbu = bSide * (hw + 7.2);
+          add(MESH.BILLBOARD, s, bbu, this._groundDyAt(s, bbu, hw) - 0.25, 1.1, 1.1, roadYaw);
         }
       }
     }
@@ -4270,8 +5693,15 @@ class RoadtripEngine {
 
   _rebaseOriginIfNeeded(detailScale) {
     if (this.camS - this.originS < 768.0) return;
+    const prevOriginX = this.originSpineX;
     this.originS += 768.0;
     this.originSpineX = this._spineXAt(this.originS);
+    const dOriginX = this.originSpineX - prevOriginX;
+    for (let i = 0; i < MAX_ROOST; i++) {
+      if (!this.roostActive[i]) continue;
+      this.roostX[i] -= dOriginX;
+      this.roostZ[i] += 768.0;
+    }
     this._rebuildAllChunks(detailScale);
   }
 
@@ -4327,7 +5757,7 @@ class RoadtripEngine {
     return mix(-0.05, 2.64, t);
   }
 
-  _realignTrafficToOpenLanes() {
+  _realignTrafficToOpenLanes(preserveJeepOffroad = false) {
     for (let i = 0; i < MAX_TRAFFIC; i++) {
       if (!this.vehActive[i]) continue;
       const lb = this._laneBlendAt(this.vehS[i]);
@@ -4339,20 +5769,22 @@ class RoadtripEngine {
       this.vehRedirectOffset[i] = 0.0;
       this.vehLaneU[i] = this._evalLaneCenterU(lb, this.vehDir[i], clamped);
     }
-    const lbCam = this._laneBlendAt(this.camS);
-    const maxFwd = this._openLaneCount(lbCam, 1) - 1;
-    const defIdx = maxFwd >= 2 ? 1 : 0;
-    this.passingState = 0;
-    this.maintainPassSpeedOnMerge = false;
-    this.preMergeSignalTimer = 0.0;
-    this.blinkerDir = 0;
-    this.laneRedirectOffset = 0.0;
-    this.driverLaneIdx = defIdx;
-    this.driverFromLaneIdx = defIdx;
-    this.driverTargetLaneIdx = defIdx;
-    this.driverLaneU = this._evalLaneCenterU(lbCam, 1, defIdx);
-    this.driverFromU = this.driverLaneU;
-    this.driverTargetU = this.driverLaneU;
+    if (!preserveJeepOffroad) {
+      const lbCam = this._laneBlendAt(this.camS);
+      const maxFwd = this._openLaneCount(lbCam, 1) - 1;
+      const defIdx = maxFwd >= 2 ? 1 : 0;
+      this.passingState = 0;
+      this.maintainPassSpeedOnMerge = false;
+      this.preMergeSignalTimer = 0.0;
+      this.blinkerDir = 0;
+      this.laneRedirectOffset = 0.0;
+      this.driverLaneIdx = defIdx;
+      this.driverFromLaneIdx = defIdx;
+      this.driverTargetLaneIdx = defIdx;
+      this.driverLaneU = this._evalLaneCenterU(lbCam, 1, defIdx);
+      this.driverFromU = this.driverLaneU;
+      this.driverTargetU = this.driverLaneU;
+    }
 
     // Cull any vehicles that were side-by-side in 6 lanes and now share a narrower lane
     for (let i = 0; i < MAX_TRAFFIC; i++) {
@@ -4360,6 +5792,7 @@ class RoadtripEngine {
       const hlI = this._vehHalfLen(this.vehMesh[i]);
       const hwI = this._vehHalfWidth(this.vehMesh[i]);
       if (
+        !preserveJeepOffroad &&
         abs(this.vehLaneU[i] - this.driverLaneU) < hwI + 1.5 &&
         abs(this.vehS[i] - this.camS) < hlI + 14.0
       ) {
@@ -4458,15 +5891,85 @@ class RoadtripEngine {
     }
   }
 
-  _triggerWindshieldSplash() {
-    for (let i = 0; i < MAX_SPLASH; i++) {
+  _triggerWindshieldSplash(isDirty = false, r = 1.0, g = 1.0, b = 1.0) {
+    const count = isDirty ? MAX_SPLASH : 44;
+    for (let i = 0; i < count; i++) {
       this.splashActive[i] = 1;
-      this.splashX[i] = rr(-0.48, 0.86);
-      this.splashY[i] = rr(-0.26, 0.28);
-      this.splashSize[i] = rr(0.012, 0.036);
-      this.splashAlpha[i] = rr(0.65, 0.98);
+      this.splashX[i] = rr(-0.50, 0.88);
+      this.splashY[i] = rr(-0.27, 0.29);
+      this.splashSize[i] = isDirty ? rr(0.016, 0.048) : rr(0.012, 0.036);
+      this.splashAlpha[i] = isDirty ? rr(0.76, 0.99) : rr(0.65, 0.98);
+      const shade = isDirty ? rr(0.84, 1.16) : 1.0;
+      this.splashColor[i * 3] = r * shade;
+      this.splashColor[i * 3 + 1] = g * shade;
+      this.splashColor[i * 3 + 2] = b * shade;
     }
-    this.wiperBonusSweeps = Math.max(this.wiperBonusSweeps, 3);
+    this.wiperBonusSweeps = Math.max(this.wiperBonusSweeps, isDirty ? 4 : 3);
+  }
+
+  _emitRoostBurst(count, intensity = 1.0) {
+    const course = OFFROAD_COURSES[this.offroadCourse];
+    const jeepCenterU = this.driverLaneU + this.swerveOffset;
+    this._evalSpineRebased(this.camS + 2.1, this.spineTmp);
+    const tx = this.spineTmp[3];
+    const tz = this.spineTmp[4];
+    const rx = -tz;
+    const rz = tx;
+
+    for (let n = 0; n < count; n++) {
+      const idx = this.roostCursor;
+      this.roostCursor = (this.roostCursor + 1) % MAX_ROOST;
+      const side = n % 2 === 0 ? -1 : 1;
+      const tireS = this.camS + (intensity > 1.2 ? rr(1.7, 3.2) : rr(1.6, 2.5));
+      const tireU =
+        intensity > 1.2
+          ? jeepCenterU + rr(-1.12, 1.12)
+          : jeepCenterU + side * rr(0.72, 1.08);
+      const env = this._offroadEnvelopeAt(tireS);
+      const trailY = this._trailElevationAt(tireS, this.offroadCourse, env);
+      this._worldPointAt(tireS, tireU, trailY + rr(0.18, 0.52), this.spineTmp2);
+
+      const fwdCarry = this.currentSpeed * rr(0.46, 0.78);
+      const latKick = side * rr(0.55, 2.15) * intensity + rr(-0.4, 0.4);
+      const upKick = rr(3.1, 6.2) * intensity;
+
+      this.roostActive[idx] = 1;
+      this.roostX[idx] = this.spineTmp2[0];
+      this.roostY[idx] = this.spineTmp2[1];
+      this.roostZ[idx] = this.spineTmp2[2];
+      this.roostVx[idx] = tx * fwdCarry + rx * latKick;
+      this.roostVy[idx] = upKick;
+      this.roostVz[idx] = tz * fwdCarry + rz * latKick;
+      this.roostSize[idx] = rr(0.13, 0.34) * (0.85 + 0.30 * intensity);
+      this.roostAngle[idx] = rr(0, TAU);
+      this.roostLife[idx] = 0.0;
+      this.roostMaxLife[idx] = rr(0.52, 0.96);
+      const shade = rr(0.84, 1.18);
+      this.roostColor[idx * 3] = course.roostRgb[0] * shade;
+      this.roostColor[idx * 3 + 1] = course.roostRgb[1] * shade;
+      this.roostColor[idx * 3 + 2] = course.roostRgb[2] * shade;
+    }
+  }
+
+  _updateRoostParticles(dt) {
+    const isDusty = OFFROAD_COURSES[this.offroadCourse].surfaceCode >= 5.5;
+    const gravity = isDusty ? 7.6 : 11.8;
+    for (let i = 0; i < MAX_ROOST; i++) {
+      if (!this.roostActive[i]) continue;
+      this.roostLife[i] += dt;
+      if (this.roostLife[i] >= this.roostMaxLife[i]) {
+        this.roostActive[i] = 0;
+        continue;
+      }
+      this.roostVy[i] -= gravity * dt;
+      this.roostX[i] += this.roostVx[i] * dt;
+      this.roostY[i] += this.roostVy[i] * dt;
+      this.roostZ[i] += this.roostVz[i] * dt;
+      this.roostAngle[i] += dt * 3.2;
+      if (isDusty) {
+        this.roostSize[i] += dt * 0.24;
+      }
+    }
   }
 
   _isClusterOffScreen() {
@@ -4540,16 +6043,28 @@ class RoadtripEngine {
       this.solarClockHours = 23.0;
       this.clockHours = 22.75 + gentleOffset;
       this.nightJumpPending = 0;
-    } else if (tMode === "ha_sun" && hass?.states?.["sun.sun"]) {
+    } else if (
+      tMode === "ha_sun" &&
+      hass?.states?.["sun.sun"] &&
+      !["unavailable", "unknown", "none", ""].includes(
+        String(hass.states["sun.sun"].state ?? "").trim().toLowerCase()
+      ) &&
+      hass.states["sun.sun"].attributes?.elevation !== null &&
+      hass.states["sun.sun"].attributes?.elevation !== undefined &&
+      hass.states["sun.sun"].attributes?.elevation !== "" &&
+      Number.isFinite(Number(hass.states["sun.sun"].attributes.elevation))
+    ) {
       this.nightJumpPending = 0;
       const sunState = hass.states["sun.sun"];
-      const elev = Number(sunState.attributes?.elevation);
+      const elev = Number(sunState.attributes.elevation);
       const rising = Boolean(sunState.attributes?.rising);
-      if (Number.isFinite(elev)) {
-        const norm = clamp((elev + 12) / 72, 0, 1);
+      if (elev >= -12.0) {
+        const norm = clamp((elev + 12.0) / 72.0, 0.0, 1.0);
         this.clockHours = rising ? mix(5.5, 12.5, norm) : mix(19.6, 12.5, norm);
       } else {
-        this.clockHours = (this.clockHours + dt / 60.0) % 24.0;
+        // Astronomical deep night (< -12 deg): map continuously through midnight (24.0 === 0.0) with nightFactor = 1
+        const deepT = clamp((-12.0 - elev) / 38.0, 0.0, 1.0);
+        this.clockHours = (rising ? mix(5.5, 0.0, deepT) : mix(19.6, 24.0, deepT)) % 24.0;
       }
       this.solarClockHours = this.clockHours;
     } else {
@@ -4567,7 +6082,8 @@ class RoadtripEngine {
             this.nightSegmentTimer <= 0 &&
             hoursToPreDawn > 0.38 &&
             this.policeStage !== 1 &&
-            !this.wildActive
+            !this.wildActive &&
+            this.offroadState === 0
           ) {
             this.nightJumpApplied = false;
             this.nightVignetteElapsed = 0.0;
@@ -4640,17 +6156,28 @@ class RoadtripEngine {
 
     // 3. Weather State Machine (2-5 min biome-weighted transitions)
     const wMode = config.weather_mode || "auto";
+    const weatherEntId =
+      typeof config.weather_entity === "string" ? config.weather_entity.trim() : "";
     let targetW = -1;
     if (wMode === "clear") targetW = 0;
     else if (wMode === "fog") targetW = 1;
     else if (wMode === "light_rain") targetW = 2;
     else if (wMode === "storm") targetW = 3;
-    else if (wMode === "ha_weather" && config.weather_entity && hass?.states?.[config.weather_entity]) {
-      const cond = String(hass.states[config.weather_entity].state || "").toLowerCase();
-      if (cond.includes("pour") || cond.includes("lightning") || cond.includes("hail")) targetW = 3;
-      else if (cond.includes("rain") || cond.includes("drizzle")) targetW = 2;
-      else if (cond.includes("fog") || cond.includes("cloudy") || cond.includes("mist")) targetW = 1;
-      else targetW = 0;
+    else if (wMode === "ha_weather" && weatherEntId && hass?.states?.[weatherEntId]) {
+      const cond = String(hass.states[weatherEntId].state ?? "").trim().toLowerCase();
+      if (cond && cond !== "unavailable" && cond !== "unknown" && cond !== "none") {
+        if (cond.includes("pour") || cond.includes("lightning") || cond.includes("hail") || cond === "exceptional") {
+          targetW = 3;
+        } else if (cond.includes("rain") || cond.includes("drizzle") || cond.includes("snow") || cond.includes("sleet")) {
+          targetW = 2;
+        } else if (cond.includes("partlycloudy") || cond.includes("sunny") || cond.includes("clear")) {
+          targetW = 0;
+        } else if (cond.includes("fog") || cond.includes("mist") || cond.includes("haze") || cond.includes("cloudy")) {
+          targetW = 1;
+        } else {
+          targetW = 0;
+        }
+      }
     }
 
     if (targetW >= 0) {
@@ -5146,7 +6673,13 @@ class RoadtripEngine {
     const defaultCruiseIdx = nFwdLanes >= 3 ? 1 : 0; // Middle lane on 6-lane, outer right lane on 2/3-lane
 
     let taperMergeYieldSpeed = 9999.0;
+    let offroadSpeedMul = 1.0;
+    let offroadApronStopHold = false;
     this.laneRedirectOffset *= exp(-dt * 5.0);
+    this.offroadSplashJolt = max(0.0, this.offroadSplashJolt - dt * 2.8);
+
+    const hwNow = this._roadHalfWidthFromBlend(lbNow);
+    const lane0U = this._evalLaneCenterU(lbNow, 1, 0);
 
     const startJeepMerge = (fromLane, toLane, blink, keepPassSpeed) => {
       const fromDir = fromLane < 0 ? -1 : 1;
@@ -5161,17 +6694,199 @@ class RoadtripEngine {
       this.maintainPassSpeedOnMerge = Boolean(keepPassSpeed);
     };
 
-    // --- Zero-Snap C1 Jeep Lane-Keeping & Real-World Overtaking State Machine ---
-    if (this.passingState === 0) {
+    // --- Real-Time (~5-Min Default) & Queued Manual Off-Road Excursion Scheduler ---
+    const offroadEnabled = config.enable_offroad !== false;
+    const intervalMin = clamp(Number(config.offroad_interval ?? 5), 1, 15);
+    if (abs(intervalMin - this.offroadIntervalMin) > 0.01) {
+      this.offroadIntervalMin = intervalMin;
+      this.offroadTimer = min(this.offroadTimer, intervalMin * 60.0 * 1.12);
+    }
+    if (!offroadEnabled) {
+      this._pendingManualOffroad = false;
+      if (this.offroadState === 1 || this.offroadState === 2) {
+        this._endOffroadSoon(detailScale);
+      }
+    } else if (this.offroadState === 0) {
+      this.offroadTimer -= dt;
+    }
+
+    const wantOffroad =
+      offroadEnabled &&
+      this.offroadState === 0 &&
+      (this._pendingManualOffroad || this.offroadTimer <= 0);
+    const offroadCandStart = ceil((this.camS + 36.0) / CHUNK_LEN) * CHUNK_LEN;
+    const offroadCandM = ((offroadCandStart % 960.0) + 960.0) % 960.0;
+    const inOffroadLandWindow = this._pendingManualOffroad
+      ? offroadCandM >= 768.0 || offroadCandM <= 312.0
+      : offroadCandM >= 768.0 || offroadCandM <= 180.0;
+    const preStageForOffroad =
+      wantOffroad && (inOffroadLandWindow || offroadCandM >= 672.0);
+
+    if (
+      wantOffroad &&
+      inOffroadLandWindow &&
+      this.passingState === 0 &&
+      this.policeStage !== 1 &&
+      this.driverLaneIdx === 0 &&
+      abs(this.driverLaneU - lane0U) < 0.65 &&
+      this._isJeepPocketClear(1, 0, lbNow, -10.0, 15.0)
+    ) {
+      this._beginOffroadAt(offroadCandStart, detailScale);
+    }
+
+    if (this.offroadState !== 0) {
+      // --- Autonomous Off-Road Excursion Driver (Turn-Off -> Trail Course -> Highway Re-Entry) ---
+      this.passingState = 0;
       this.maintainPassSpeedOnMerge = false;
       this.preMergeSignalTimer = 0.0;
+      const course = OFFROAD_COURSES[this.offroadCourse];
 
-      // Smoothly merge inward before 3-lane / 6-lane tapers close, or onto middle interstate lane
+      if (this.offroadState === 1) {
+        this.blinkerDir = 1;
+        if (this.camS < this.offroadStartS - 4.0) {
+          const preDecel = sstep(this.offroadStartS - 36.0, this.offroadStartS, this.camS);
+          offroadSpeedMul = mix(1.0, 0.72, preDecel);
+          if (abs(this.driverLaneU - lane0U) > 0.6 && !this._isJeepPocketClear(1, 0, lbNow, -12.0, 16.0)) {
+            offroadSpeedMul *= 0.80;
+          } else {
+            this.driverTargetU = lane0U;
+            this.driverLaneU = mix(this.driverLaneU, lane0U, min(1.0, dt * 4.2));
+          }
+        } else if (
+          this.driverLaneU < lane0U - 0.65 &&
+          !this._isJeepPocketClear(1, 0, lbNow, -12.0, 16.0)
+        ) {
+          // Defense-in-depth: never cut across an occupied outer lane 0; re-queue on highway safely
+          this.offroadState = 0;
+          this.offroadStartS = -99999.0;
+          this.offroadEndS = -99999.0;
+          this._pendingManualOffroad = true;
+          this._rebuildAllChunks(detailScale);
+        } else {
+          const env = this._offroadEnvelopeAt(this.camS);
+          const trailU = this._trailCenterUAt(this.camS, hwNow);
+          offroadSpeedMul = mix(0.72, course.speedMul, env);
+          this.driverTargetU = trailU;
+          this.driverLaneU = mix(this.driverLaneU, trailU, min(1.0, dt * 5.2));
+          if (env >= 0.42) {
+            this.offroadState = 2;
+            this.blinkerDir = 0;
+            this._emitRoostBurst(10, 1.15);
+          }
+        }
+      } else if (this.offroadState === 2) {
+        const env = this._offroadEnvelopeAt(this.camS);
+        const trailU = this._trailCenterUAt(this.camS, hwNow);
+        const wheelWeave = (0.52 * sin(this.time * 1.45) + 0.25 * cos(this.time * 2.7)) * env;
+        this.driverTargetU = trailU + wheelWeave;
+        this.driverLaneU = mix(this.driverLaneU, this.driverTargetU, min(1.0, dt * 5.4));
+
+        const surge = course.surfaceCode >= 6.5 ? 0.18 * sin(this.time * 2.6) : 0.13 * sin(this.time * 1.85);
+        offroadSpeedMul = course.speedMul * (1.0 + surge);
+
+        for (let c = 0; c < 3; c++) {
+          this.jeepDirt[c] = mix(this.jeepDirt[c], course.dirtRgb[c], min(1.0, dt * 1.8));
+        }
+        this.jeepDirt[3] = min(1.0, this.jeepDirt[3] + dt * course.dirtRate);
+
+        this.roostSpawnAcc += dt * (11.0 + this.currentSpeed * 0.65);
+        if (this.roostSpawnAcc >= 1.0) {
+          const nEmit = min(6, this.roostSpawnAcc | 0);
+          this.roostSpawnAcc -= nEmit;
+          this._emitRoostBurst(nEmit, 0.92);
+        }
+
+        this.offroadBogTimer -= dt;
+        if (this.offroadBogTimer <= 0 && this.camS + 46.0 < this.offroadEndS - 32.0) {
+          this.offroadBogTimer = course.bogRate * rr(0.65, 1.35);
+          const bogS = this.camS + rr(32.0, 52.0);
+          const bogEnv = this._offroadEnvelopeAt(bogS);
+          const bogHw = this._roadHalfWidthFromBlend(this._laneBlendAt(bogS));
+          const bogU = this._trailCenterUAt(bogS, bogHw) + rr(-0.62, 0.62);
+          const bogY = this._trailElevationAt(bogS, this.offroadCourse, bogEnv) + 0.065;
+          this._spawnHazard(
+            8,
+            bogS,
+            bogU,
+            rr(1.85, 2.95),
+            bogY,
+            course.bogRgb[0],
+            course.bogRgb[1],
+            course.bogRgb[2]
+          );
+        }
+
+        if (this.camS >= this.offroadEndS - 42.0) {
+          this.offroadState = 3;
+          this.blinkerDir = -1;
+        }
+      } else {
+        this.blinkerDir = -1;
+        const trailU = this._trailCenterUAt(this.camS, hwNow);
+        const mergeT = sstep(this.offroadEndS - 42.0, this.offroadEndS + 4.0, this.camS);
+        let targetMergeU = mix(trailU, lane0U, mergeT);
+        offroadSpeedMul = mix(course.speedMul, 1.0, mergeT);
+
+        const lane0Clear = this._isJeepPocketClear(1, 0, lbNow, -11.0, 15.0);
+        if (mergeT > 0.35 && this.driverLaneU > hwNow + 0.45 && !lane0Clear) {
+          // Yield to a stop on the wide unobstructed trailhead apron (before offroadEndS + 3.0) until lane 0 clears
+          targetMergeU = max(targetMergeU, hwNow + 2.05);
+          const apronEase = sstep(this.offroadEndS + 2.0, this.offroadEndS - 20.0, this.camS);
+          taperMergeYieldSpeed = min(taperMergeYieldSpeed, this.baseCruiseSpeed * 0.52 * apronEase);
+          this.brakeFactor = max(this.brakeFactor, (1.0 - apronEase) * 0.38);
+          offroadApronStopHold = true;
+        }
+
+        this.driverTargetU = targetMergeU;
+        this.driverLaneU = mix(this.driverLaneU, targetMergeU, min(1.0, dt * 5.0));
+
+        if (
+          (this.camS >= this.offroadEndS + 2.0 || mergeT >= 0.96) &&
+          abs(this.driverLaneU - lane0U) < 0.36
+        ) {
+          this.offroadState = 0;
+          this._offroadExitRequested = false;
+          this.offroadStartS = -99999.0;
+          this.offroadEndS = -99999.0;
+          this.driverLaneIdx = 0;
+          this.driverFromLaneIdx = 0;
+          this.driverTargetLaneIdx = 0;
+          this.blinkerDir = 0;
+          this.offroadTimer = this.offroadIntervalMin * 60.0 * rr(0.88, 1.12);
+        }
+      }
+    } else if (this.passingState === 0) {
+      // --- Zero-Snap C1 Jeep Lane-Keeping & Real-World Overtaking State Machine ---
+      if (this.jeepDirt[3] > 0.001) {
+        const washRate = 0.0095 + this.rainAmount * 0.038;
+        this.jeepDirt[3] = max(0.0, this.jeepDirt[3] - dt * washRate);
+      }
+      this.maintainPassSpeedOnMerge = false;
+      this.preMergeSignalTimer = 0.0;
+      this.blinkerDir = preStageForOffroad && this.policeStage !== 1 ? 1 : 0;
+
+      // Smoothly merge inward before 3-lane / 6-lane tapers close, step right lane-by-lane when staging for off-road, or drift to middle interstate lane
       if (this.driverLaneIdx >= nFwdLanes) {
         const retIdx = max(0, nFwdLanes - 1);
         this.passingState = 4;
         startJeepMerge(this.driverLaneIdx, retIdx, 1, false);
-      } else if (nPassCorridor >= 3 && this.driverLaneIdx === 0 && this._isJeepPocketClear(1, 1, lbNow, -26.0, 34.0)) {
+      } else if (preStageForOffroad && this.policeStage !== 1 && this.driverLaneIdx > 0) {
+        const stepRightIdx = this.driverLaneIdx - 1;
+        if (this._isJeepPocketClear(1, stepRightIdx, lbNow, -14.0, 18.0)) {
+          this.passingState = 4;
+          startJeepMerge(this.driverLaneIdx, stepRightIdx, 1, false);
+        } else {
+          offroadSpeedMul = 0.88;
+          const targetCruiseU = this._evalLaneCenterU(lbNow, 1, this.driverLaneIdx) + this.laneRedirectOffset;
+          this.driverTargetU = targetCruiseU;
+          this.driverLaneU = mix(this.driverLaneU, targetCruiseU, min(1.0, dt * 6.0));
+        }
+      } else if (
+        !wantOffroad &&
+        nPassCorridor >= 3 &&
+        this.driverLaneIdx === 0 &&
+        this._isJeepPocketClear(1, 1, lbNow, -26.0, 34.0)
+      ) {
         this.passingState = 4;
         startJeepMerge(0, 1, -1, false);
       } else {
@@ -5184,7 +6899,7 @@ class RoadtripEngine {
       // Scan ahead in Jeep's lane for slower leader within 36m bumper-to-bumper
       let blockerIdx = -1;
       let minBumperGap = 36.0;
-      if (this.passingState === 0) {
+      if (this.passingState === 0 && !preStageForOffroad) {
         for (let i = 0; i < MAX_TRAFFIC; i++) {
           if (!this.vehActive[i] || this.vehDir[i] < 0) continue;
           const hw = this._vehHalfWidth(this.vehMesh[i]);
@@ -5413,6 +7128,11 @@ class RoadtripEngine {
       }
     }
 
+    if (this.offroadState === 0 && this.passingState !== 0 && this.jeepDirt[3] > 0.001) {
+      const washRate = 0.0095 + this.rainAmount * 0.038;
+      this.jeepDirt[3] = max(0.0, this.jeepDirt[3] - dt * washRate);
+    }
+
     // Blinker pulse (~1.85 Hz)
     if (this.blinkerDir !== 0) {
       this.blinkerPhase = (this.blinkerPhase + dt * 1.85) % 1.0;
@@ -5422,6 +7142,7 @@ class RoadtripEngine {
 
     // --- Strictly Monotonic Bumper-to-Bumper Adaptive Cruise Control ---
     this._updateHazards(dt, lbNow);
+    this._updateRoostParticles(dt);
     const prevCamS = this.camS;
     const jeepCenterU = this.driverLaneU + this.swerveOffset;
 
@@ -5436,7 +7157,7 @@ class RoadtripEngine {
     const passBoost = keepPassBoost ? (isTwoLanePass ? 1.34 : 1.24) : 1.0;
     let desiredSpeed = min(
       taperMergeYieldSpeed,
-      this.baseCruiseSpeed * passBoost * (1.0 - this.brakeFactor * 0.55)
+      this.baseCruiseSpeed * passBoost * offroadSpeedMul * (1.0 - this.brakeFactor * 0.55)
     );
 
     let hardLeaderIdx = -1;
@@ -5454,6 +7175,7 @@ class RoadtripEngine {
 
       // Gently open a zipper pocket when an ahead vehicle in a closing lane must merge into Jeep's lane
       if (
+        this.offroadState === 0 &&
         !holdMergeSpeed &&
         (this.needsTaperYield[i] === this.driverTargetLaneIdx ||
           (this.vehTargetLaneIdx[i] >= nFwdLanes && this.vehTargetLaneIdx[i] - 1 === this.driverTargetLaneIdx)) &&
@@ -5522,6 +7244,13 @@ class RoadtripEngine {
         this.currentSpeed = min(this.currentSpeed, this.vehSpeed[hardLeaderIdx]);
       }
     }
+    if (offroadApronStopHold) {
+      const maxApronS = max(prevCamS, this.offroadEndS + 3.0);
+      if (this.camS > maxApronS) {
+        this.camS = maxApronS;
+        this.currentSpeed = 0.0;
+      }
+    }
 
     this._rebaseOriginIfNeeded(detailScale);
 
@@ -5543,7 +7272,7 @@ class RoadtripEngine {
     this._updateAITraffic(dt, desiredVehicles, this.driverLaneU + this.swerveOffset);
 
     // Rain Puddles & Hero Script Director (45-120s Cooldown)
-    if (this.wetness > 0.25 && config.enable_hero_events !== false) {
+    if (this.offroadState === 0 && this.wetness > 0.25 && config.enable_hero_events !== false) {
       this.puddleSpawnTimer -= dt * (0.5 + this.rainAmount * 1.4);
       if (this.puddleSpawnTimer <= 0) {
         this.puddleSpawnTimer = rr(8.0, 18.0);
@@ -5557,7 +7286,7 @@ class RoadtripEngine {
     this._resolveNightVignetteJump(dt, config);
     this._updateMirrorDots();
 
-    // Populate Jeep digital dashboard cluster uniform (speedometer + MPH/KMH)
+    // Populate Jeep digital dashboard cluster uniform (speedometer + MPH/KMH + 4X4 badge)
     const isKmh = hass?.config?.unit_system?.length === "km";
     const rawDisplaySpd = this.currentSpeed * (isKmh ? 3.6 : 2.236936);
     if (abs(rawDisplaySpd - this.displayedSpeed) > 12.0) {
@@ -5567,7 +7296,7 @@ class RoadtripEngine {
     }
     this.dashReadout[0] = Math.round(this.displayedSpeed);
     this.dashReadout[1] = isKmh ? 1.0 : 0.0;
-    this.dashReadout[2] = 0.0;
+    this.dashReadout[2] = this.offroadState !== 0 ? 1.0 : 0.0;
     this.dashReadout[3] = 0.0;
   }
 
@@ -5605,7 +7334,7 @@ class RoadtripEngine {
     }
   }
 
-  _spawnHazard(type, s, u, rad) {
+  _spawnHazard(type, s, u, rad, yOff = 0.055, r = 1.0, g = 1.0, b = 1.0) {
     for (let i = 0; i < MAX_HAZARDS; i++) {
       if (!this.hazActive[i]) {
         this.hazActive[i] = 1;
@@ -5613,7 +7342,11 @@ class RoadtripEngine {
         this.hazTriggered[i] = 0;
         this.hazS[i] = s;
         this.hazU[i] = u;
+        this.hazYOff[i] = yOff;
         this.hazRadius[i] = rad;
+        this.hazTint[i * 3] = r;
+        this.hazTint[i * 3 + 1] = g;
+        this.hazTint[i * 3 + 2] = b;
         return;
       }
     }
@@ -5636,10 +7369,23 @@ class RoadtripEngine {
           this.swerveTarget = this.hazU[i] >= this.driverLaneU ? -0.46 : 0.46;
         }
       } else if (this.hazType[i] === 2 && !this.hazTriggered[i] && abs(ds) < 2.2) {
-        // Puddle splash!
+        // Highway rain puddle splash!
         if (abs(this.hazU[i] - (this.driverLaneU + this.swerveOffset)) < this.hazRadius[i] + 0.7) {
           this.hazTriggered[i] = 1;
-          this._triggerWindshieldSplash();
+          this._triggerWindshieldSplash(false, 1.0, 1.0, 1.0);
+        }
+      } else if (this.hazType[i] === 8 && !this.hazTriggered[i] && abs(ds) < 2.6) {
+        // Off-road muddy bog hole / tidal sand puddle splash!
+        if (abs(this.hazU[i] - (this.driverLaneU + this.swerveOffset)) < this.hazRadius[i] + 0.95) {
+          this.hazTriggered[i] = 1;
+          const c = OFFROAD_COURSES[this.offroadCourse];
+          this._triggerWindshieldSplash(true, c.splashRgb[0], c.splashRgb[1], c.splashRgb[2]);
+          this._emitRoostBurst(18, 1.65);
+          for (let k = 0; k < 3; k++) {
+            this.jeepDirt[k] = mix(this.jeepDirt[k], c.dirtRgb[k], 0.45);
+          }
+          this.jeepDirt[3] = min(1.0, this.jeepDirt[3] + 0.18);
+          this.offroadSplashJolt = 1.0;
         }
       }
     }
@@ -5834,8 +7580,8 @@ class RoadtripEngine {
       this.wildU = -dir * 11.5;
       this.wildDir = dir;
       this.wildSpeed = rr(5.2, 6.8);
-    } else {
-      // Event 4: Pothole or Puddle Road Hazard
+    } else if (this.offroadState === 0) {
+      // Event 4: Pothole or Puddle Road Hazard (highway only)
       const isPuddle = this.wetness > 0.18 || rnd() < 0.45;
       this._spawnHazard(
         isPuddle ? 2 : 1,
@@ -5936,14 +7682,17 @@ class RoadtripEngine {
 
     // Evaluate road tangent, curvature & hill slope at Jeep position
     const s0 = this.camS;
-    this._evalSpineRebased(s0, this.spineTmp);
+    const lb0 = this._evalSpineRebased(s0, this.spineTmp);
     const x0 = this.spineTmp[0], y0 = this.spineTmp[1], z0 = this.spineTmp[2];
     const tx0 = this.spineTmp[3], tz0 = this.spineTmp[4];
+    const hw0 = this.spineTmp[5];
     const rx0 = -tz0, rz0 = tx0;
 
-    this._evalSpineRebased(s0 + 8.0, this.spineTmp2);
+    const lb1 = this._evalSpineRebased(s0 + 8.0, this.spineTmp2);
     const tx1 = this.spineTmp2[3], tz1 = this.spineTmp2[4];
     const y1 = this.spineTmp2[1];
+    const hw1 = this.spineTmp2[5];
+    void lb0;
 
     const roadYaw = atan2(-tx0, -tz0);
     const nextYaw = atan2(-tx1, -tz1);
@@ -5951,9 +7700,72 @@ class RoadtripEngine {
     if (dYaw > PI) dYaw -= TAU;
     if (dYaw < -PI) dYaw += TAU;
 
-    const hillPitch = atan2(y1 - y0, 8.0);
-    const laneVel = (this.driverTargetU - this.driverLaneU) * (this.passingState === 2 || this.passingState === 4 ? 0.6 : 0.0);
-    const targetSteer = clamp(dYaw * 6.8 - (laneVel + (this.swerveTarget - this.swerveOffset) * 1.6) * 0.42, -1.15, 1.15);
+    // Off-Road 3D Terrain Elevation, Trail Heading & Course-Specific 4x4 Suspension Articulation
+    const offShoulderW =
+      this.offroadState !== 0 ? sstep(hw0 + 0.4, hw0 + 3.8, this.driverLaneU) : 0.0;
+    const offEnv0 = offShoulderW > 0.001 ? this._offroadEnvelopeAt(s0) : 0.0;
+    const offEnv1 = offShoulderW > 0.001 ? this._offroadEnvelopeAt(s0 + 6.0) : 0.0;
+    const trailY0 = offEnv0 > 0.001 ? this._trailElevationAt(s0, this.offroadCourse, offEnv0) : 0.0;
+    const trailY1 = offEnv1 > 0.001 ? this._trailElevationAt(s0 + 6.0, this.offroadCourse, offEnv1) : 0.0;
+    this.offroadYOffset = mix(this.offroadYOffset, trailY0 * offShoulderW, min(1.0, dt * 11.0));
+    const trailSlopePitch = atan2((trailY1 - trailY0) * offShoulderW, 6.0);
+
+    let targetTrailYaw = 0.0;
+    if (this.offroadState === 1 || this.offroadState === 2) {
+      if (s0 >= this.offroadStartS - 6.0) {
+        const uAhead = this._trailCenterUAt(s0 + 8.0, hw1);
+        targetTrailYaw = clamp(-atan2(uAhead - this.driverLaneU, 9.0), -0.44, 0.44);
+      }
+    } else if (this.offroadState === 3) {
+      const mergeTAhead = sstep(this.offroadEndS - 42.0, this.offroadEndS + 6.0, s0 + 8.0);
+      const uAhead = mix(
+        this._trailCenterUAt(s0 + 8.0, hw1),
+        this._evalLaneCenterU(lb1, 1, 0),
+        mergeTAhead
+      );
+      targetTrailYaw = clamp(-atan2(uAhead - this.driverLaneU, 9.0), -0.42, 0.42);
+    }
+    this.offroadYawOffset = mix(this.offroadYawOffset || 0.0, targetTrailYaw, min(1.0, dt * 4.6));
+
+    let articHeave = 0.0;
+    let articRoll = 0.0;
+    let articPitch = 0.0;
+    let articSteer = 0.0;
+    if (offShoulderW > 0.01) {
+      const wArt = offShoulderW * max(0.38, swayCfg);
+      const surf = OFFROAD_COURSES[this.offroadCourse].surfaceCode;
+      if (surf >= 6.5) {
+        // Rocky Foothill Climb / Rubble Scramble: deep axle-articulation rock-crawl lurch & boulder tilt
+        articRoll = (sin(s0 * 0.56) * 0.098 + cos(s0 * 0.94) * 0.056) * wArt;
+        articHeave = ((fbm2(s0 * 0.42, 3.7, 2) - 0.48) * 0.145 - this.offroadSplashJolt * 0.08) * wArt;
+        articPitch = sin(s0 * 0.68) * 0.056 * wArt;
+        articSteer = sin(s0 * 0.72) * 0.34 * offShoulderW;
+      } else if (surf >= 5.5) {
+        // Coastal Beach Dunes & Sand: floaty sweeping dune crests & banked sand carving
+        articRoll = sin(s0 * 0.16) * 0.072 * wArt;
+        articHeave = (sin(s0 * 0.22) * 0.078 - this.offroadSplashJolt * 0.07) * wArt;
+        articPitch = cos(s0 * 0.22) * 0.044 * wArt;
+        articSteer = cos(s0 * 0.18) * 0.24 * offShoulderW;
+      } else {
+        // Muddy Forest Bog / Jungle Washout / Backlot Whoops: sloppy mud-rut chatter & bog bottom-outs
+        articRoll = (fbm2(this.time * 4.6, 2.1, 2) - 0.5) * 0.135 * wArt;
+        articHeave = ((fbm2(this.time * 6.2, 5.4, 2) - 0.5) * 0.115 - this.offroadSplashJolt * 0.105) * wArt;
+        articPitch = ((fbm2(this.time * 3.9, 8.2, 2) - 0.5) * 0.068 - this.offroadSplashJolt * 0.055) * wArt;
+        articSteer = sin(this.time * 5.6) * 0.28 * offShoulderW;
+      }
+    }
+
+    const hillPitch = atan2(y1 - y0, 8.0) + trailSlopePitch;
+    const laneVel =
+      (this.driverTargetU - this.driverLaneU) *
+      (this.passingState === 2 || this.passingState === 4 || this.offroadState !== 0 ? 0.6 : 0.0);
+    const targetSteer = clamp(
+      (dYaw + this.offroadYawOffset * 0.45) * 6.8 -
+        (laneVel + (this.swerveTarget - this.swerveOffset) * 1.6) * 0.42 +
+        articSteer,
+      -1.15,
+      1.15
+    );
     this.steerWheelAngle = mix(this.steerWheelAngle, targetSteer, min(1.0, dt * 6.5));
 
     // Layered Simplex/Value FBM noise for continuous asphalt vibration & soft Jeep suspension sway
@@ -5963,28 +7775,31 @@ class RoadtripEngine {
     const curveRoll = clamp(-dYaw * 0.65 + laneVel * 0.025, -0.06, 0.06) * swayCfg;
     const brakeNoseDive = -this.brakeFactor * 0.045;
 
-    this.suspHeave = vib + swayY;
-    this.suspRoll = mix(this.suspRoll, curveRoll + buffetRoll, min(1.0, dt * 5.0));
-    this.suspPitch = mix(this.suspPitch, hillPitch + brakeNoseDive, min(1.0, dt * 4.5));
+    this.suspHeave = vib + swayY + articHeave;
+    this.suspRoll = mix(this.suspRoll, curveRoll + buffetRoll + articRoll, min(1.0, dt * 5.5));
+    this.suspPitch = mix(this.suspPitch, hillPitch + brakeNoseDive + articPitch, min(1.0, dt * 5.0));
 
     // Driver world eye position (left-seat offset -0.24m from Jeep centerline)
     const jeepCenterU = this.driverLaneU + this.swerveOffset;
     const driverU = jeepCenterU - 0.24;
     this.camPos[0] = x0 + rx0 * driverU;
-    this.camPos[1] = y0 + 1.56 + this.suspHeave;
+    this.camPos[1] = y0 + this.offroadYOffset + 1.56 + this.suspHeave;
     this.camPos[2] = z0 + rz0 * driverU;
 
     // Jeep headlight source in world space (front bumper ahead of hood)
-    this.jeepLightPos[0] = x0 + rx0 * jeepCenterU + tx0 * 2.2;
-    this.jeepLightPos[1] = y0 + 0.92 + this.suspHeave;
-    this.jeepLightPos[2] = z0 + rz0 * jeepCenterU + tz0 * 2.2;
+    const vehHeadingYaw = roadYaw + this.offroadYawOffset;
+    const lhx = -sin(vehHeadingYaw);
+    const lhz = -cos(vehHeadingYaw);
+    this.jeepLightPos[0] = x0 + rx0 * jeepCenterU + lhx * 2.2;
+    this.jeepLightPos[1] = y0 + this.offroadYOffset + 0.92 + this.suspHeave;
+    this.jeepLightPos[2] = z0 + rz0 * jeepCenterU + lhz * 2.2;
     const lpPitch = hillPitch - 0.035;
-    this.jeepLightDir[0] = tx0 * cos(lpPitch);
+    this.jeepLightDir[0] = lhx * cos(lpPitch);
     this.jeepLightDir[1] = sin(lpPitch);
-    this.jeepLightDir[2] = tz0 * cos(lpPitch);
+    this.jeepLightDir[2] = lhz * cos(lpPitch);
 
     // World Camera Orientation = Jeep Orientation + Driver Head LookYaw/LookPitch
-    const totalYaw = roadYaw + this.lookYaw;
+    const totalYaw = vehHeadingYaw + this.lookYaw;
     const totalPitch = this.suspPitch + this.lookPitch;
     const cp = cos(totalPitch), sp = sin(totalPitch);
     const cy = cos(totalYaw), sy = sin(totalYaw);
@@ -6025,6 +7840,7 @@ class RoadtripEngine {
     );
 
     // Cockpit Rig Camera: driver eye at (0,0,0), rotates ONLY by head lookYaw/lookPitch + subtle vib!
+    const cockpitShake = vib * 0.35 + articHeave * 0.14;
     const hcy = cos(this.lookYaw), hsy = sin(this.lookYaw);
     const hcp = cos(this.lookPitch), hsp = sin(this.lookPitch);
     const hfx = -hsy * hcp;
@@ -6032,8 +7848,8 @@ class RoadtripEngine {
     const hfz = -hcy * hcp;
     mat4LookAt(
       this.matCockpitView,
-      0, vib * 0.35, 0,
-      hfx, hfy + vib * 0.35, hfz,
+      0, cockpitShake, 0,
+      hfx, hfy + cockpitShake, hfz,
       0, 1, 0
     );
   }
@@ -6121,7 +7937,7 @@ class RoadtripEngine {
     gl.bindVertexArray(this.vaoSky);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // 2. Chunked Road, Bridge Water & Terrain Pass
+    // 2. Chunked Road, Bridge Water, Off-Road Trail & Terrain Pass
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
@@ -6152,10 +7968,11 @@ class RoadtripEngine {
     gl.uniform3fv(uRoad.uJeepLightDir, this.jeepLightDir);
     gl.uniform1f(uRoad.uHeadlightStrength, this.headlightStrength);
     gl.uniform4fv(uRoad.uPlaneShadow, this.planeShadow);
+    gl.uniform1f(uRoad.uOffroadType, OFFROAD_COURSES[this.offroadCourse].surfaceCode);
     gl.bindVertexArray(this.vaoRoad);
     gl.drawElements(gl.TRIANGLES, this.roadIndexCount, gl.UNSIGNED_INT, 0);
 
-    // 3. Hardware-Instanced Roadside Props, Bridges, Traffic & Hero Actors
+    // 3. Hardware-Instanced Roadside Props, Trail Obstacles, Bridges, Traffic & Hero Actors
     gl.useProgram(this.progInst.prog);
     const uInst = this.progInst.u;
     gl.uniformMatrix4fv(uInst.uViewProj, false, this.matVP);
@@ -6168,6 +7985,7 @@ class RoadtripEngine {
     gl.uniform3fv(uInst.uFogCol, this.fogCol);
     gl.uniform4fv(uInst.uEnvParams, this.envParams);
     gl.uniform3fv(uInst.uJeepColor, this.jeepColorRgb);
+    gl.uniform4fv(uInst.uJeepDirt, this.jeepDirt);
     gl.uniform3fv(uInst.uJeepLightPos, this.jeepLightPos);
     gl.uniform3fv(uInst.uJeepLightDir, this.jeepLightDir);
     gl.uniform1f(uInst.uHeadlightStrength, this.headlightStrength);
@@ -6195,7 +8013,7 @@ class RoadtripEngine {
     const posTmp = this.skyParams; // reuse 4-float scratch
     const buf = this.instScratch;
 
-    for (let m = 0; m <= MESH.BRIDGE_TRUSS; m++) {
+    for (let m = 0; m < MESH.COUNT; m++) {
       let idx = this.meshBucketHead[m];
       if (idx < 0) continue;
       let count = 0;
@@ -6317,7 +8135,7 @@ class RoadtripEngine {
       this._drawInstancedMesh(MESH.WILDLIFE, 1);
     }
 
-    // 4. World Transparent & Additive FX Pass (Blob Shadows, Puddles/Potholes, Rain, Light Flares)
+    // 4. World Transparent & Additive FX Pass (Blob Shadows, Puddles/Potholes/Bogs, Rain, Fender Roost, Light Flares)
     gl.useProgram(this.progFx.prog);
     const uFx = this.progFx.u;
     gl.uniformMatrix4fv(uFx.uViewProj, false, this.matVP);
@@ -6333,7 +8151,7 @@ class RoadtripEngine {
     gl.depthMask(false);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-    // 4a. Ground Decals: Soft Vehicle Blob Shadows + Potholes + Puddles
+    // 4a. Ground Decals: Soft Vehicle Blob Shadows + Potholes + Puddles + Off-Road Bog Holes
     let groundFxCount = 0;
     for (let i = 0; i < MAX_TRAFFIC && groundFxCount < MAX_INST_BATCH; i++) {
       if (!this.vehActive[i]) continue;
@@ -6356,8 +8174,9 @@ class RoadtripEngine {
     }
     for (let i = 0; i < MAX_HAZARDS && groundFxCount < MAX_INST_BATCH; i++) {
       if (!this.hazActive[i]) continue;
-      const yaw = this._worldPointAt(this.hazS[i], this.hazU[i], 0.055, posTmp);
+      const yaw = this._worldPointAt(this.hazS[i], this.hazU[i], this.hazYOff[i] || 0.055, posTmp);
       const rad = this.hazRadius[i];
+      const hType = this.hazType[i];
       const o = groundFxCount * 12;
       buf[o] = posTmp[0];
       buf[o + 1] = posTmp[1];
@@ -6365,27 +8184,27 @@ class RoadtripEngine {
       buf[o + 3] = rad * 1.9;
       buf[o + 4] = yaw;
       buf[o + 5] = rad * 2.5;
-      buf[o + 6] = this.hazType[i] === 2 ? 0.78 : 0.92;
-      buf[o + 7] = this.hazType[i]; // 1: pothole, 2: puddle
-      buf[o + 8] = 1;
-      buf[o + 9] = 1;
-      buf[o + 10] = 1;
+      buf[o + 6] = hType === 2 ? 0.78 : hType === 8 ? 0.88 : 0.92;
+      buf[o + 7] = hType; // 1: pothole, 2: puddle, 8: off-road bog hole
+      buf[o + 8] = this.hazTint[i * 3];
+      buf[o + 9] = this.hazTint[i * 3 + 1];
+      buf[o + 10] = this.hazTint[i * 3 + 2];
       buf[o + 11] = 0.0;
       groundFxCount++;
     }
     this._drawInstancedMesh(MESH.GROUND_QUAD, groundFxCount);
 
-    // 4b. Instanced 3D Diagonal Rain Streaks around camera (abyssal-garden fract-box technique)
+    // 4b. Instanced 3D Diagonal Rain Streaks + 3D Flying Mud/Sand/Dust Roost Particles
+    let worldAlphaFxCount = 0;
     if (this.rainAmount > 0.04) {
       const rainTarget = Math.min(
         MAX_RAIN,
         Math.floor(MAX_RAIN * this.rainAmount * (config.detail_level === "low" ? 0.5 : 1.0))
       );
-      let rCount = 0;
       const boxW = 24.0, boxH = 12.0, boxD = 28.0;
       const fallY = this.time * (13.0 + 7.0 * this.stormAmount);
       const windX = this.time * (2.2 + 2.4 * this.stormAmount);
-      for (let i = 0; i < rainTarget; i++) {
+      for (let i = 0; i < rainTarget && worldAlphaFxCount < MAX_INST_BATCH; i++) {
         const s0 = this.rainSeeds[i * 4];
         const s1 = this.rainSeeds[i * 4 + 1];
         const s2 = this.rainSeeds[i * 4 + 2];
@@ -6393,22 +8212,42 @@ class RoadtripEngine {
         const ry = boxH * 0.65 - ((((s1 * boxH + fallY) % boxH) + boxH) % boxH);
         const rz = -1.6 - ((((s2 * boxD - this.camS * 0.85) % boxD) + boxD) % boxD);
 
-        const o = rCount * 12;
+        const o = worldAlphaFxCount * 12;
         buf[o] = this.camPos[0] + this.camRight[0] * rx + this.camFwd[0] * -rz;
         buf[o + 1] = this.camPos[1] + ry;
         buf[o + 2] = this.camPos[2] + this.camRight[2] * rx + this.camFwd[2] * -rz;
         buf[o + 3] = 0.022;
         buf[o + 4] = -0.18; // Diagonal slant
         buf[o + 5] = 0.52 + 0.35 * this.stormAmount;
-        buf[o + 6] = (0.22 + 0.26 * this.rainAmount);
+        buf[o + 6] = 0.22 + 0.26 * this.rainAmount;
         buf[o + 7] = 3.0; // fxType 3: rain streak
         buf[o + 8] = 0.76;
         buf[o + 9] = 0.84;
         buf[o + 10] = 0.94;
         buf[o + 11] = 1.0; // billboard-world
-        rCount++;
+        worldAlphaFxCount++;
       }
-      this._drawInstancedMesh(MESH.BILLBOARD_QUAD, rCount);
+    }
+    for (let i = 0; i < MAX_ROOST && worldAlphaFxCount < MAX_INST_BATCH; i++) {
+      if (!this.roostActive[i]) continue;
+      const life01 = this.roostLife[i] / max(0.01, this.roostMaxLife[i]);
+      const o = worldAlphaFxCount * 12;
+      buf[o] = this.roostX[i];
+      buf[o + 1] = this.roostY[i];
+      buf[o + 2] = this.roostZ[i];
+      buf[o + 3] = this.roostSize[i];
+      buf[o + 4] = this.roostAngle[i];
+      buf[o + 5] = this.roostSize[i] * 0.86;
+      buf[o + 6] = (1.0 - life01 * life01) * 0.88;
+      buf[o + 7] = 9.0; // fxType 9: 3D mud clod / sand roost / rock dust puff
+      buf[o + 8] = this.roostColor[i * 3];
+      buf[o + 9] = this.roostColor[i * 3 + 1];
+      buf[o + 10] = this.roostColor[i * 3 + 2];
+      buf[o + 11] = 1.0; // billboard-world
+      worldAlphaFxCount++;
+    }
+    if (worldAlphaFxCount > 0) {
+      this._drawInstancedMesh(MESH.BILLBOARD_QUAD, worldAlphaFxCount);
     }
 
     // 4c. Additive Light Flares & Volumetric Cones (Headlights, Taillights, Police Strobes, Lighthouse)
@@ -6535,7 +8374,7 @@ class RoadtripEngine {
     gl.depthMask(true);
     gl.clear(gl.DEPTH_BUFFER_BIT);
 
-    // 5a. Windshield Splash Droplets (behind wipers/pillars, in front of world)
+    // 5a. Windshield Splash Droplets & Chunky Mud/Sand Splatter (behind wipers/pillars, in front of world)
     let dropCount = 0;
     for (let i = 0; i < MAX_SPLASH; i++) {
       if (!this.splashActive[i]) continue;
@@ -6547,10 +8386,10 @@ class RoadtripEngine {
       buf[o + 4] = 0.0;
       buf[o + 5] = 1.0;
       buf[o + 6] = this.splashAlpha[i];
-      buf[o + 7] = 4.0; // fxType 4: windshield droplet
-      buf[o + 8] = 1.0;
-      buf[o + 9] = 1.0;
-      buf[o + 10] = 1.0;
+      buf[o + 7] = 4.0; // fxType 4: windshield droplet / mud splatter
+      buf[o + 8] = this.splashColor[i * 3];
+      buf[o + 9] = this.splashColor[i * 3 + 1];
+      buf[o + 10] = this.splashColor[i * 3 + 2];
       buf[o + 11] = 2.0; // cockpit-rig
       dropCount++;
     }
@@ -6701,21 +8540,25 @@ class EndlessRoadtripCard extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._config = deepClone(DEFAULT_CONFIG);
     this._baseConfig = deepClone(DEFAULT_CONFIG);
-    this._rawIncomingConfig = {};
+    this._baseSig = "";
+    this._localOverrideUpdatedAt = 0;
+    this._hydratedUserDataKey = null;
+    this._hydratingUserDataKey = null;
     this._hass = null;
     this._isPanel = false;
+    this._editPreview = false;
     this._pickerPreviewMode = false;
     this._drawerOpen = false;
     this._domBuilt = false;
+    this._hapticsBound = false;
+    this._lastSelectionHaptic = 0;
+    this._pendingHaptics = new Map();
     this._rafId = null;
     this._resizeObserver = null;
-    this._userDataDebounceTimer = null;
-    this._pendingUserDataCardId = null;
-    this._pendingUserDataEnvelope = undefined;
-    this._hydratedUserCardId = null;
-    this._localMutationSeq = 0;
+    this._saveDebounceTimer = null;
     this._postLayoutTimer = null;
     this._boundWindowResize = () => this._handleViewportEnvironmentChange();
+    this._boundVisibilityChange = () => this._handleVisibilityChange();
 
     this._gl = null;
     this._engine = null;
@@ -6726,9 +8569,25 @@ class EndlessRoadtripCard extends HTMLElement {
     this._forceImmediateRedraw = true;
     this._lastBiomeMode = "auto";
     this._lastDetailLevel = "medium";
+    this._lastOffroadUiActive = null;
 
     // Cast-safe canonical asset URL helper (`hass.hassUrl` -> `import.meta.url`)
     this._resolveAssetUrl = (relPath) => resolveAssetUrl(relPath, this._hass);
+  }
+
+  _isCurrentUserAdmin() {
+    return Boolean(this._hass && this._hass.user && this._hass.user.is_admin === true);
+  }
+
+  _resolveEffectiveAdminLock(cardId, inEditDialog = false) {
+    if (inEditDialog) {
+      return Boolean(this._baseConfig?.admin_lock ?? DEFAULT_CONFIG.admin_lock);
+    }
+    const lockEnv = readLocalAdminLockOverride(cardId, this._baseSig);
+    if (lockEnv) {
+      return Boolean(lockEnv.admin_lock);
+    }
+    return Boolean(this._baseConfig?.admin_lock ?? DEFAULT_CONFIG.admin_lock);
   }
 
   set isPanel(value) {
@@ -6745,6 +8604,57 @@ class EndlessRoadtripCard extends HTMLElement {
     return this._isPanel;
   }
 
+  set preview(value) {
+    const next = Boolean(value);
+    if (this._editPreview !== next) {
+      this._editPreview = next;
+      if (this.isConnected && !this._pickerPreviewMode) {
+        this._handleViewportEnvironmentChange();
+      }
+    }
+  }
+
+  get preview() {
+    return this._editPreview;
+  }
+
+  _reconcileLocalOverrideForCaller() {
+    if (!this._baseConfig) return false;
+    const cardId = this._baseConfig.card_id || this._config?.card_id || "default";
+    const inEditDialog = this._editPreview || (this.isConnected && this._isInsideEditDialog());
+    if (inEditDialog) {
+      this._localOverrideUpdatedAt = 0;
+      this._config = deepClone(this._baseConfig);
+      return true;
+    }
+
+    const effectiveLock = this._resolveEffectiveAdminLock(cardId, false);
+    const localEnv = readLocalConfigOverride(cardId, this._baseSig);
+    const isAdmin = this._isCurrentUserAdmin();
+    const canApplyLocalOverride = !effectiveLock || isAdmin || HAS_USER_SPECIFIC_SETTINGS;
+    const safeOverride = sanitizeOverrideForCaller(
+      localEnv?.config || {},
+      effectiveLock,
+      isAdmin
+    );
+
+    // Never record localEnv.updated_at when card-scoped overrides were stripped prior to hass attach
+    this._localOverrideUpdatedAt =
+      localEnv && canApplyLocalOverride ? localEnv.updated_at : 0;
+
+    this._config = {
+      ...deepClone(this._baseConfig),
+      ...safeOverride,
+      admin_lock:
+        isAdmin && typeof safeOverride.admin_lock === "boolean"
+          ? safeOverride.admin_lock
+          : effectiveLock,
+      type: `custom:${CARD_TAG}`,
+      card_id: cardId,
+    };
+    return true;
+  }
+
   setConfig(config) {
     if (!config || typeof config !== "object") {
       throw new Error(`${CARD_TITLE}: Invalid configuration provided.`);
@@ -6754,37 +8664,19 @@ class EndlessRoadtripCard extends HTMLElement {
     const resolvedCardId =
       clonedIncoming.card_id || this._baseConfig?.card_id || this._config?.card_id || "default";
 
-    this._rawIncomingConfig = clonedIncoming;
     this._baseConfig = {
       ...deepClone(DEFAULT_CONFIG),
       ...clonedIncoming,
       type: `custom:${CARD_TAG}`,
       card_id: resolvedCardId,
     };
-
-    if (this._hydratedUserCardId && this._hydratedUserCardId !== resolvedCardId) {
-      this._hydratedUserCardId = null;
+    const nextBaseSig = computeConfigSignature(this._baseConfig);
+    if (this._baseSig && this._baseSig !== nextBaseSig) {
+      this._hydratedUserDataKey = null;
     }
+    this._baseSig = nextBaseSig;
 
-    const skipOverrides = this.isConnected && this._isInsideEditDialog();
-    const localEnvelope = skipOverrides ? null : readLocalConfigOverride(resolvedCardId);
-    const { config: effectiveConfig, prunedEnvelope, wasPruned } = resolveEffectiveConfig(
-      this._baseConfig,
-      clonedIncoming,
-      localEnvelope,
-      skipOverrides
-    );
-
-    if (!skipOverrides && wasPruned) {
-      if (prunedEnvelope) {
-        writeLocalConfigOverride(resolvedCardId, prunedEnvelope);
-      } else {
-        clearLocalConfigOverride(resolvedCardId);
-      }
-      void writeUserConfigOverride(this._hass, resolvedCardId, prunedEnvelope);
-    }
-
-    this._config = effectiveConfig;
+    this._reconcileLocalOverrideForCaller();
 
     if (!this._domBuilt) {
       this._buildShadowDOM();
@@ -6800,9 +8692,7 @@ class EndlessRoadtripCard extends HTMLElement {
       } else {
         this._initRendererIfNeeded();
         this._applyConfigToView();
-        if (!skipOverrides) {
-          void this._hydrateUserConfigOverride();
-        }
+        this._hydrateUserConfigFromHass();
       }
     }
 
@@ -6812,7 +8702,21 @@ class EndlessRoadtripCard extends HTMLElement {
     }
   }
 
+  _getWatchedEntityIds() {
+    const ids = [];
+    if (this._config?.time_mode === "ha_sun") {
+      ids.push("sun.sun");
+    }
+    const weatherEnt =
+      typeof this._config?.weather_entity === "string" ? this._config.weather_entity.trim() : "";
+    if (weatherEnt && weatherEnt.includes(".")) {
+      ids.push(weatherEnt);
+    }
+    return ids;
+  }
+
   set hass(hass) {
+    const prevHass = this._hass;
     this._hass = hass;
     const liveEditor = this.shadowRoot?.querySelector('[data-role="live-editor"]');
     if (liveEditor) {
@@ -6821,9 +8725,37 @@ class EndlessRoadtripCard extends HTMLElement {
     if (!this.isConnected || this._pickerPreviewMode) {
       return;
     }
-    if (!this._isInsideEditDialog()) {
-      void this._hydrateUserConfigOverride();
+
+    const themeChanged =
+      !prevHass ||
+      prevHass.selectedTheme !== hass?.selectedTheme ||
+      prevHass.themes?.darkMode !== hass?.themes?.darkMode;
+    if (themeChanged) {
+      this._forceImmediateRedraw = true;
     }
+
+    const watchedIds = this._getWatchedEntityIds();
+    const watchedChanged = watchedIds.some(
+      (entityId) => prevHass?.states?.[entityId] !== hass?.states?.[entityId]
+    );
+    if (watchedChanged) {
+      this._forceImmediateRedraw = true;
+    }
+
+    const userOrRoleChanged =
+      !prevHass ||
+      prevHass.user?.id !== hass?.user?.id ||
+      prevHass.user?.is_admin !== hass?.user?.is_admin;
+    if (userOrRoleChanged) {
+      if (!this._saveDebounceTimer) {
+        this._reconcileLocalOverrideForCaller();
+        this._applyConfigToView();
+      } else {
+        this._syncAdminLockUi();
+      }
+      this._hydrateUserConfigFromHass();
+    }
+
     if (this._domBuilt && String(this._isFullHeightActive()) !== this.dataset.fullscreen) {
       this._handleViewportEnvironmentChange();
     }
@@ -6834,7 +8766,7 @@ class EndlessRoadtripCard extends HTMLElement {
   }
 
   getCardSize() {
-    return Math.max(3, Math.round(this._getCardHeight() / 75));
+    return Math.max(1, Math.round(this._getCardHeight() / 50));
   }
 
   getGridOptions() {
@@ -6859,36 +8791,61 @@ class EndlessRoadtripCard extends HTMLElement {
       return;
     }
 
-    const inEditDialog = this._isInsideEditDialog();
-    if (inEditDialog) {
-      this._config = deepClone(this._baseConfig);
+    if (!this._saveDebounceTimer) {
+      this._reconcileLocalOverrideForCaller();
     }
 
     this._setupResizeObserver();
     this._initRendererIfNeeded();
     this._applyConfigToView();
-    this._startAnimationLoop();
-
-    if (!inEditDialog) {
-      void this._hydrateUserConfigOverride();
+    if (typeof document === "undefined" || !document.hidden) {
+      this._startAnimationLoop();
     }
+    this._hydrateUserConfigFromHass();
 
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this._boundVisibilityChange);
+    }
     if (typeof window !== "undefined") {
       window.addEventListener("resize", this._boundWindowResize, { passive: true });
-      window.requestAnimationFrame(() => {
-        this._handleViewportEnvironmentChange();
+      if (this._postLayoutRafId !== null && this._postLayoutRafId !== undefined) {
+        window.cancelAnimationFrame(this._postLayoutRafId);
+      }
+      this._postLayoutRafId = window.requestAnimationFrame(() => {
+        this._postLayoutRafId = null;
+        if (this.isConnected && !this._pickerPreviewMode) {
+          this._handleViewportEnvironmentChange();
+        }
       });
+      if (this._postLayoutTimer) {
+        clearTimeout(this._postLayoutTimer);
+      }
       this._postLayoutTimer = setTimeout(() => {
         this._postLayoutTimer = null;
-        this._handleViewportEnvironmentChange();
+        if (this.isConnected && !this._pickerPreviewMode) {
+          this._handleViewportEnvironmentChange();
+        }
       }, 150);
     }
   }
 
   disconnectedCallback() {
     this._stopAnimationLoop();
+    this._pendingHaptics.clear();
+    for (const dlg of this.shadowRoot?.querySelectorAll("dialog[open]") || []) {
+      try {
+        dlg.close();
+      } catch (_) {}
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this._boundVisibilityChange);
+    }
     if (typeof window !== "undefined") {
       window.removeEventListener("resize", this._boundWindowResize);
+      if (this._postLayoutRafId !== null && this._postLayoutRafId !== undefined) {
+        window.cancelAnimationFrame(this._postLayoutRafId);
+        this._postLayoutRafId = null;
+      }
     }
     if (this._postLayoutTimer) {
       clearTimeout(this._postLayoutTimer);
@@ -6898,16 +8855,24 @@ class EndlessRoadtripCard extends HTMLElement {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
     }
-    if (this._userDataDebounceTimer) {
-      clearTimeout(this._userDataDebounceTimer);
-      this._userDataDebounceTimer = null;
-      if (this._pendingUserDataCardId !== null && this._pendingUserDataEnvelope !== undefined) {
-        const flushCardId = this._pendingUserDataCardId;
-        const flushEnvelope = this._pendingUserDataEnvelope;
-        this._pendingUserDataCardId = null;
-        this._pendingUserDataEnvelope = undefined;
-        void writeUserConfigOverride(this._hass, flushCardId, flushEnvelope);
-      }
+    if (this._saveDebounceTimer) {
+      clearTimeout(this._saveDebounceTimer);
+      this._saveDebounceTimer = null;
+      void this._persistUserConfigOverride();
+    }
+    this._disposeRenderer(false);
+  }
+
+  _handleVisibilityChange() {
+    if (!this.isConnected || this._pickerPreviewMode) return;
+    if (typeof document !== "undefined" && document.hidden) {
+      this._stopAnimationLoop();
+    } else {
+      const now = performance.now();
+      this._lastSimTime = now;
+      this._lastDrawTime = now - FRAME_INTERVAL_MS;
+      this._forceImmediateRedraw = true;
+      this._startAnimationLoop();
     }
   }
 
@@ -6958,7 +8923,7 @@ class EndlessRoadtripCard extends HTMLElement {
   }
 
   _isFullHeightActive() {
-    if (this._pickerPreviewMode || this._isInsideEditDialog()) {
+    if (this._pickerPreviewMode || this._editPreview || this._isInsideEditDialog()) {
       return false;
     }
 
@@ -7041,13 +9006,59 @@ class EndlessRoadtripCard extends HTMLElement {
     }
   }
 
+  _isDrawerFocusedWhileOpen() {
+    const openModal = this.shadowRoot?.querySelector("dialog[open]");
+    if (openModal && typeof openModal.matches === "function" && openModal.matches(":focus-within")) {
+      return true;
+    }
+    const drawer = this.shadowRoot?.querySelector('[data-role="settings-drawer"]');
+    if (!drawer || drawer.dataset.open !== "true") return false;
+    if (typeof drawer.matches === "function" && drawer.matches(":focus-within")) {
+      return true;
+    }
+    const liveEditor = this.shadowRoot?.querySelector('[data-role="live-editor"]');
+    return Boolean(liveEditor?.shadowRoot?.activeElement);
+  }
+
   _handleViewportEnvironmentChange() {
     if (!this._domBuilt || this._pickerPreviewMode) return;
+    if (this._isDrawerFocusedWhileOpen()) return;
     const viewport = this.shadowRoot?.querySelector('[data-role="viewport"]');
     this._applyFullscreenHeight(viewport);
     if (typeof this._resizeCanvasNow === "function") {
       this._resizeCanvasNow();
     }
+  }
+
+  /* ------------------ Companion App Haptics (`window` event) --------------- */
+
+  _initHaptics() {
+    if (this._hapticsBound || !this.shadowRoot) return;
+    this._hapticsBound = true;
+    this.shadowRoot.addEventListener(
+      "click",
+      (e) => {
+        if (e.__forgeHapticHandled) return;
+        const el = e.composedPath().find((n) => n?.dataset?.haptic);
+        if (!el || isHapticTargetDisabled(el)) return;
+        e.__forgeHapticHandled = true;
+        this._haptic(el.dataset.haptic);
+      },
+      { capture: true }
+    );
+  }
+
+  _haptic(type = "light") {
+    if (this._config?.haptics === false) return;
+    if (this._pickerPreviewMode) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (!VALID_HAPTIC_TYPES.has(type)) return;
+    if (type === "selection") {
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      if (now - (this._lastSelectionHaptic || 0) < HAPTIC_SELECTION_THROTTLE_MS) return;
+      this._lastSelectionHaptic = now;
+    }
+    dispatchCompanionHaptic(type);
   }
 
   /* ------------------------------ DOM & Events ----------------------------- */
@@ -7057,7 +9068,9 @@ class EndlessRoadtripCard extends HTMLElement {
       <style>
         :host {
           display: block;
+          min-width: 0;
           --rt-primary: var(--primary-color, #03a9f4);
+          --rt-on-primary: var(--text-primary-color, #ffffff);
           --rt-bg: var(--ha-card-background, var(--card-background-color, #ffffff));
           --rt-surface: var(--secondary-background-color, #f5f5f5);
           --rt-text: var(--primary-text-color, #212121);
@@ -7073,6 +9086,7 @@ class EndlessRoadtripCard extends HTMLElement {
         ha-card {
           position: relative;
           overflow: hidden;
+          min-width: 0;
           min-height: 220px;
           border-radius: var(--ha-card-border-radius, 12px);
           background: var(--rt-bg);
@@ -7112,7 +9126,7 @@ class EndlessRoadtripCard extends HTMLElement {
         }
         :host([data-picker-preview="true"]) canvas,
         :host([data-picker-preview="true"]) .title-overlay,
-        :host([data-picker-preview="true"]) .settings-gear-btn {
+        :host([data-picker-preview="true"]) .corner-actions {
           display: none !important;
         }
         .picker-preview {
@@ -7132,8 +9146,12 @@ class EndlessRoadtripCard extends HTMLElement {
         }
         .picker-badge {
           position: absolute;
-          left: 14px;
+          inset-inline-start: 14px;
           bottom: 12px;
+          max-width: calc(100% - 28px);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
           padding: 4px 10px;
           border-radius: 999px;
           background: var(--rt-surface);
@@ -7147,9 +9165,11 @@ class EndlessRoadtripCard extends HTMLElement {
         }
         .title-overlay {
           position: absolute;
-          left: 16px;
+          inset-inline-start: 16px;
           top: 14px;
           z-index: 3;
+          max-width: calc(100% - 116px);
+          box-sizing: border-box;
           pointer-events: none;
           padding: 5px 11px;
           border-radius: 999px;
@@ -7165,16 +9185,32 @@ class EndlessRoadtripCard extends HTMLElement {
         .title-text {
           font-size: 13px;
           font-weight: 600;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
           color: var(--ha-card-header-color, var(--rt-text));
           letter-spacing: 0.02em;
         }
-        .settings-gear-btn {
+        ha-icon {
+          --mdc-icon-size: 18px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .corner-actions {
           position: absolute;
           top: 12px;
-          right: 12px;
+          inset-inline-end: 12px;
           z-index: 5;
-          width: 34px;
-          height: 34px;
+          display: inline-flex;
+          align-items: center;
+          gap: 8px;
+        }
+        .corner-icon-btn {
+          appearance: none;
+          width: 36px;
+          height: 36px;
+          padding: 0;
           display: inline-flex;
           align-items: center;
           justify-content: center;
@@ -7185,29 +9221,40 @@ class EndlessRoadtripCard extends HTMLElement {
           backdrop-filter: blur(8px);
           color: var(--rt-muted);
           cursor: pointer;
-          opacity: 0.52;
-          transition: opacity 0.2s ease, transform 0.2s ease, background-color 0.2s ease, color 0.2s ease;
+          opacity: 0.55;
+          transition: opacity 0.2s ease, transform 0.2s ease, background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
         }
-        ha-card:hover .settings-gear-btn,
-        .settings-gear-btn:focus-visible,
-        .settings-gear-btn[data-active="true"] {
+        .corner-icon-btn[hidden] {
+          display: none !important;
+        }
+        ha-card:hover .corner-icon-btn,
+        .corner-icon-btn:focus-visible,
+        .corner-icon-btn[data-active="true"] {
           opacity: 1;
           color: var(--rt-text);
           background: var(--rt-surface);
         }
+        .offroad-btn[data-active="true"] {
+          color: var(--rt-primary);
+          border-color: var(--rt-primary);
+          background: color-mix(in srgb, var(--rt-primary) 16%, var(--rt-bg));
+        }
         .settings-gear-btn:hover {
           transform: rotate(24deg);
         }
-        .settings-gear-btn svg {
-          width: 18px;
-          height: 18px;
-          fill: currentColor;
+        .offroad-btn:hover {
+          transform: translateY(-1px);
+        }
+        .corner-icon-btn:focus-visible,
+        .drawer-close-btn:focus-visible {
+          outline: 2px solid var(--rt-primary);
+          outline-offset: 2px;
         }
         .drawer-backdrop {
           position: absolute;
           inset: 0;
           z-index: 10;
-          background: rgba(0, 0, 0, 0.44);
+          background: rgba(0, 0, 0, 0.45);
           opacity: 0;
           pointer-events: none;
           transition: opacity 0.2s ease;
@@ -7219,54 +9266,63 @@ class EndlessRoadtripCard extends HTMLElement {
         .settings-drawer {
           position: absolute;
           top: 0;
-          right: 0;
+          inset-inline-end: -340px;
           bottom: 0;
           z-index: 11;
-          width: min(330px, 88%);
+          width: min(320px, 88%);
           max-height: 100%;
           box-sizing: border-box;
           display: flex;
           flex-direction: column;
           background: var(--rt-bg);
           color: var(--rt-text);
-          border-left: 1px solid var(--rt-border);
+          border-inline-start: 1px solid var(--rt-border);
           box-shadow: none;
           pointer-events: none;
           visibility: hidden;
-          transform: translateX(102%);
-          transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0.22s;
+          transform: none;
+          transition: inset-inline-end 0.22s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0.22s;
           user-select: auto;
         }
         .settings-drawer[data-open="true"] {
-          transform: translateX(0);
+          inset-inline-end: 0;
+          transform: none;
           box-shadow: -8px 0 28px rgba(0, 0, 0, 0.2);
           pointer-events: auto;
           visibility: visible;
-          transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
+          transition: inset-inline-end 0.22s cubic-bezier(0.16, 1, 0.3, 1), visibility 0s linear 0s;
         }
         .drawer-header {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          padding: 11px 14px;
+          gap: 8px;
+          padding: 12px 14px;
           border-bottom: 1px solid var(--rt-border);
         }
         .drawer-title {
-          font-size: 13px;
+          font-size: 14px;
           font-weight: 600;
-          letter-spacing: 0.02em;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
           color: var(--rt-text);
         }
         .drawer-close-btn {
           appearance: none;
-          border: 1px solid var(--rt-border);
+          width: 32px;
+          height: 32px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          border: none;
           background: transparent;
           color: var(--rt-muted);
-          font-size: 18px;
-          line-height: 1;
-          padding: 4px 8px;
-          border-radius: 6px;
+          padding: 0;
+          border-radius: 8px;
           cursor: pointer;
+          flex-shrink: 0;
+          transition: background-color 0.15s ease, color 0.15s ease;
         }
         .drawer-close-btn:hover {
           color: var(--rt-text);
@@ -7275,6 +9331,8 @@ class EndlessRoadtripCard extends HTMLElement {
         .drawer-body {
           flex: 1;
           overflow-y: auto;
+          -webkit-overflow-scrolling: touch;
+          overscroll-behavior: contain;
           padding: 12px 14px 16px;
         }
       </style>
@@ -7322,17 +9380,29 @@ class EndlessRoadtripCard extends HTMLElement {
           </div>
         </div>
 
-        <button
-          type="button"
-          class="settings-gear-btn"
-          data-role="settings-gear"
-          aria-label="Card Settings"
-          title="Card Settings"
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.03-1.58ZM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2Z"/>
-          </svg>
-        </button>
+        <div class="corner-actions" data-role="corner-actions">
+          <button
+            type="button"
+            class="corner-icon-btn offroad-btn"
+            data-role="offroad-trigger"
+            data-haptic="light"
+            aria-label="Trigger Off-Road Excursion"
+            aria-pressed="false"
+            title="Off-Road Now"
+          >
+            <ha-icon icon="mdi:terrain" aria-hidden="true"></ha-icon>
+          </button>
+          <button
+            type="button"
+            class="corner-icon-btn settings-gear-btn"
+            data-role="settings-gear"
+            data-haptic="light"
+            aria-label="Card Settings"
+            title="Card Settings"
+          >
+            <ha-icon icon="mdi:cog" aria-hidden="true"></ha-icon>
+          </button>
+        </div>
 
         <div class="drawer-backdrop" data-role="drawer-backdrop"></div>
         <aside
@@ -7347,9 +9417,11 @@ class EndlessRoadtripCard extends HTMLElement {
               type="button"
               class="drawer-close-btn"
               data-role="settings-close"
+              data-haptic="light"
               aria-label="Close Settings"
+              title="Close Settings"
             >
-              &times;
+              <ha-icon icon="mdi:close" aria-hidden="true"></ha-icon>
             </button>
           </div>
           <div class="drawer-body" data-role="drawer-body"></div>
@@ -7357,10 +9429,35 @@ class EndlessRoadtripCard extends HTMLElement {
       </ha-card>
     `;
 
+    this._initHaptics();
+
+    const offroadBtn = this.shadowRoot.querySelector('[data-role="offroad-trigger"]');
     const gearBtn = this.shadowRoot.querySelector('[data-role="settings-gear"]');
     const closeBtn = this.shadowRoot.querySelector('[data-role="settings-close"]');
     const backdrop = this.shadowRoot.querySelector('[data-role="drawer-backdrop"]');
     const canvas = this.shadowRoot.querySelector('[data-role="canvas"]');
+
+    offroadBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (this._config?.enable_offroad === false) {
+        this._haptic("warning");
+        return;
+      }
+      if (!this._engine) {
+        this._initRendererIfNeeded();
+      }
+      if (this._engine) {
+        const detailScale =
+          this._config.detail_level === "low"
+            ? 0.55
+            : this._config.detail_level === "high"
+              ? 1.35
+              : 1.0;
+        this._engine.triggerOffroadToggle(detailScale);
+        this._syncOffroadButtonState(true);
+        this._forceImmediateRedraw = true;
+      }
+    });
 
     gearBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -7390,19 +9487,62 @@ class EndlessRoadtripCard extends HTMLElement {
     });
     canvas.addEventListener("webglcontextrestored", () => {
       this._webglLost = false;
-      this._engine = null;
-      this._gl = null;
+      this._disposeRenderer(true);
       if (this.isConnected && !this._pickerPreviewMode) {
         this._initRendererIfNeeded();
-        this._forceImmediateRedraw = true;
+        this._applyConfigToView();
       }
     });
 
     this._domBuilt = true;
   }
 
+  _syncOffroadButtonState(force = false) {
+    if (!this._domBuilt || !this.shadowRoot) return;
+    const offroadBtn = this.shadowRoot.querySelector('[data-role="offroad-trigger"]');
+    if (!offroadBtn) return;
+    offroadBtn.hidden = this._config?.enable_offroad === false;
+    const active = Boolean(this._engine && this._engine.isOffroadActive());
+    if (!force && active === this._lastOffroadUiActive) return;
+    this._lastOffroadUiActive = active;
+    offroadBtn.dataset.active = String(active);
+    offroadBtn.setAttribute("aria-pressed", String(active));
+    offroadBtn.title = active ? "Return to Highway" : "Off-Road Now";
+    offroadBtn.setAttribute(
+      "aria-label",
+      active ? "Return to Highway" : "Trigger Off-Road Excursion"
+    );
+  }
+
+  _shouldHideGearForCaller() {
+    if (!this._hass) return false;
+    const isLocked = Boolean(this._config?.admin_lock);
+    const isAdmin = this._isCurrentUserAdmin();
+    return isLocked && !isAdmin && !HAS_USER_SPECIFIC_SETTINGS;
+  }
+
+  _syncAdminLockUi() {
+    if (!this._domBuilt || !this.shadowRoot) return;
+    const gearBtn = this.shadowRoot.querySelector('[data-role="settings-gear"]');
+    const hideGear = this._shouldHideGearForCaller();
+    if (gearBtn) {
+      gearBtn.hidden = hideGear;
+    }
+    if (hideGear && this._drawerOpen) {
+      this._toggleDrawer(false);
+    }
+    const liveEditor = this.shadowRoot.querySelector('[data-role="live-editor"]');
+    if (liveEditor) {
+      liveEditor.hass = this._hass;
+      if (typeof liveEditor.setConfig === "function") {
+        liveEditor.setConfig(this._config);
+      }
+    }
+  }
+
   _toggleDrawer(open) {
-    this._drawerOpen = Boolean(open);
+    const nextOpen = Boolean(open) && !this._shouldHideGearForCaller();
+    this._drawerOpen = nextOpen;
     const drawer = this.shadowRoot.querySelector('[data-role="settings-drawer"]');
     const backdrop = this.shadowRoot.querySelector('[data-role="drawer-backdrop"]');
     const gearBtn = this.shadowRoot.querySelector('[data-role="settings-gear"]');
@@ -7419,6 +9559,7 @@ class EndlessRoadtripCard extends HTMLElement {
         });
         drawerBody.appendChild(liveEditor);
       }
+      liveEditor.hass = this._hass;
       liveEditor.setConfig(this._config);
     }
 
@@ -7434,45 +9575,83 @@ class EndlessRoadtripCard extends HTMLElement {
     const updated = event.detail?.config;
     if (!updated || typeof updated !== "object") return;
 
-    this._localMutationSeq += 1;
-    const cardId =
-      this._baseConfig?.card_id || this._config?.card_id || updated.card_id || "default";
+    const cardId = this._config?.card_id || updated.card_id || "default";
+    const isAdmin = this._isCurrentUserAdmin();
+    const currentlyLocked = Boolean(this._config?.admin_lock);
 
-    this._config = {
-      ...deepClone(DEFAULT_CONFIG),
-      ...deepClone(updated),
-      type: `custom:${CARD_TAG}`,
-      card_id: cardId,
-    };
+    if (!isAdmin && currentlyLocked) {
+      if (!HAS_USER_SPECIFIC_SETTINGS) {
+        this._syncAdminLockUi();
+        return;
+      }
+      const allowedUserUpdates = sanitizeOverrideForCaller(updated, true, false);
+      this._config = {
+        ...deepClone(this._baseConfig || DEFAULT_CONFIG),
+        ...allowedUserUpdates,
+        admin_lock: true,
+        type: `custom:${CARD_TAG}`,
+        card_id: cardId,
+      };
+    } else {
+      this._config = {
+        ...deepClone(DEFAULT_CONFIG),
+        ...deepClone(updated),
+        admin_lock: isAdmin ? Boolean(updated.admin_lock) : currentlyLocked,
+        type: `custom:${CARD_TAG}`,
+        card_id: cardId,
+      };
+    }
+
     this._applyConfigToView();
 
-    const envelope = buildOverrideEnvelope(this._baseConfig, this._config);
-    if (envelope) {
-      writeLocalConfigOverride(cardId, envelope);
-    } else {
-      clearLocalConfigOverride(cardId);
+    const now = Date.now();
+    this._localOverrideUpdatedAt = now;
+    if (isAdmin) {
+      writeLocalAdminLockOverride(cardId, Boolean(this._config.admin_lock), this._baseSig, now);
     }
+    writeLocalConfigOverride(cardId, this._config, this._baseSig, now);
 
-    this._pendingUserDataCardId = cardId;
-    this._pendingUserDataEnvelope = envelope;
-    if (this._userDataDebounceTimer) {
-      clearTimeout(this._userDataDebounceTimer);
+    if (this._saveDebounceTimer) {
+      clearTimeout(this._saveDebounceTimer);
     }
-    this._userDataDebounceTimer = setTimeout(() => {
-      this._userDataDebounceTimer = null;
-      const syncCardId = this._pendingUserDataCardId ?? cardId;
-      const syncEnvelope =
-        this._pendingUserDataEnvelope !== undefined ? this._pendingUserDataEnvelope : envelope;
-      this._pendingUserDataCardId = null;
-      this._pendingUserDataEnvelope = undefined;
-      void writeUserConfigOverride(this._hass, syncCardId, syncEnvelope);
-    }, USER_DATA_DEBOUNCE_MS);
+    this._saveDebounceTimer = setTimeout(() => {
+      this._saveDebounceTimer = null;
+      void this._persistUserConfigOverride();
+    }, SAVE_DEBOUNCE_MS);
   }
 
-  async _hydrateUserConfigOverride() {
+  async _persistUserConfigOverride() {
+    if (!this._hass || typeof this._hass.callWS !== "function") {
+      return;
+    }
+
+    const cardId = this._config?.card_id || "default";
+    const storageKey = getStorageKey(cardId);
+    const payload = {
+      base_sig: this._baseSig || computeConfigSignature(this._baseConfig || this._config),
+      updated_at: this._localOverrideUpdatedAt || Date.now(),
+      config: deepClone(this._config),
+    };
+
+    try {
+      await this._hass.callWS({
+        type: "frontend/set_user_data",
+        key: storageKey,
+        value: payload,
+      });
+    } catch (err) {
+      console.debug(
+        `[${CARD_TAG}] frontend/set_user_data unavailable, retaining localStorage override:`,
+        err?.message || err
+      );
+    }
+  }
+
+  async _hydrateUserConfigFromHass() {
     if (
       !this.isConnected ||
       this._pickerPreviewMode ||
+      this._editPreview ||
       this._isInsideEditDialog() ||
       !this._hass ||
       typeof this._hass.callWS !== "function"
@@ -7480,55 +9659,100 @@ class EndlessRoadtripCard extends HTMLElement {
       return;
     }
 
-    const cardId = this._baseConfig?.card_id || this._config?.card_id || "default";
-    if (this._hydratedUserCardId === cardId) {
-      return;
-    }
-    this._hydratedUserCardId = cardId;
-    const seqAtStart = this._localMutationSeq;
-
-    const remoteEnvelope = await readUserConfigOverride(this._hass, cardId);
+    const userId = this._hass.user?.id || "anon";
+    const cardId = this._config?.card_id || "default";
+    const hydrateKey = `${userId}|${cardId}|${this._baseSig || ""}`;
     if (
-      !remoteEnvelope ||
-      !this.isConnected ||
-      this._pickerPreviewMode ||
-      this._isInsideEditDialog() ||
-      seqAtStart !== this._localMutationSeq ||
-      (this._baseConfig?.card_id || this._config?.card_id || "default") !== cardId
+      this._hydratedUserDataKey === hydrateKey ||
+      this._hydratingUserDataKey === hydrateKey
     ) {
       return;
     }
+    this._hydratingUserDataKey = hydrateKey;
 
-    const localEnvelope = readLocalConfigOverride(cardId);
-    const localTs = localEnvelope?.updated_at || 0;
-    const remoteTs = remoteEnvelope.updated_at || 0;
-    if (localEnvelope && localTs > remoteTs) {
-      return;
-    }
+    try {
+      const res = await this._hass.callWS({
+        type: "frontend/get_user_data",
+        key: getStorageKey(cardId),
+      });
+      this._hydratedUserDataKey = hydrateKey;
+      this._hydratingUserDataKey = null;
 
-    const { config: nextConfig, prunedEnvelope } = resolveEffectiveConfig(
-      this._baseConfig,
-      this._rawIncomingConfig,
-      remoteEnvelope,
-      false
-    );
+      if (
+        !this.isConnected ||
+        this._pickerPreviewMode ||
+        this._editPreview ||
+        this._isInsideEditDialog() ||
+        this._saveDebounceTimer
+      ) {
+        return;
+      }
 
-    if (prunedEnvelope) {
-      writeLocalConfigOverride(cardId, prunedEnvelope);
-    } else {
-      clearLocalConfigOverride(cardId);
-    }
+      const remoteEnv = parseOverrideEnvelope(res?.value, this._baseSig);
+      if (
+        res &&
+        Object.prototype.hasOwnProperty.call(res, "value") &&
+        res.value &&
+        !remoteEnv
+      ) {
+        Promise.resolve(
+          this._hass.callWS({
+            type: "frontend/set_user_data",
+            key: getStorageKey(cardId),
+            value: null,
+          })
+        ).catch(() => {});
+        return;
+      }
 
-    this._config = nextConfig;
-    this._applyConfigToView();
-
-    const liveEditor = this.shadowRoot?.querySelector('[data-role="live-editor"]');
-    if (liveEditor && typeof liveEditor.setConfig === "function") {
-      liveEditor.setConfig(this._config);
+      if (remoteEnv && remoteEnv.updated_at >= (this._localOverrideUpdatedAt || 0)) {
+        const isAdmin = this._isCurrentUserAdmin();
+        const effectiveLock = this._resolveEffectiveAdminLock(cardId, false);
+        const safeRemote = sanitizeOverrideForCaller(remoteEnv.config, effectiveLock, isAdmin);
+        const nextLock =
+          isAdmin && typeof safeRemote.admin_lock === "boolean"
+            ? safeRemote.admin_lock
+            : effectiveLock;
+        this._localOverrideUpdatedAt = remoteEnv.updated_at;
+        this._config = {
+          ...deepClone(this._baseConfig || DEFAULT_CONFIG),
+          ...safeRemote,
+          admin_lock: nextLock,
+          type: `custom:${CARD_TAG}`,
+          card_id: cardId,
+        };
+        if (isAdmin) {
+          writeLocalAdminLockOverride(cardId, nextLock, this._baseSig, remoteEnv.updated_at);
+        }
+        writeLocalConfigOverride(cardId, this._config, this._baseSig, remoteEnv.updated_at);
+        const liveEditor = this.shadowRoot?.querySelector('[data-role="live-editor"]');
+        if (liveEditor && typeof liveEditor.setConfig === "function") {
+          liveEditor.setConfig(this._config);
+        }
+        this._applyConfigToView();
+      }
+    } catch (_) {
+      this._hydratingUserDataKey = null;
     }
   }
 
   /* ---------------------- WebGL 2 Lifecycle & 30 FPS Loop ------------------ */
+
+  _disposeRenderer(contextAlreadyLost = false) {
+    if (this._engine) {
+      if (!contextAlreadyLost && !this._webglLost) {
+        try {
+          this._engine.dispose();
+        } catch (_) {}
+      }
+      this._engine = null;
+    }
+    this._gl = null;
+    this._fallback2dCtx = null;
+    this._lastBiomeMode = "auto";
+    this._lastDetailLevel = "medium";
+    this._lastOffroadUiActive = null;
+  }
 
   _initRendererIfNeeded() {
     if (this._engine || this._fallback2dCtx) return;
@@ -7569,6 +9793,9 @@ class EndlessRoadtripCard extends HTMLElement {
       return;
     }
 
+    this._syncAdminLockUi();
+    this._syncOffroadButtonState(true);
+
     const viewport = this.shadowRoot.querySelector('[data-role="viewport"]');
     this._applyFullscreenHeight(viewport);
 
@@ -7590,14 +9817,36 @@ class EndlessRoadtripCard extends HTMLElement {
     if (this._engine) {
       const nextBiome = this._config.biome_mode || "auto";
       const nextDetail = this._config.detail_level || "medium";
-      if (nextBiome !== this._lastBiomeMode || nextDetail !== this._lastDetailLevel) {
-        this._engine.pinnedBiome = BIOME_KEYS.indexOf(nextBiome);
-        this._engine.originSpineX = this._engine._spineXAt(this._engine.originS);
-        this._engine._syncBiomeColorsAt(this._engine.camS, true);
+      const biomeChanged = nextBiome !== this._lastBiomeMode;
+      const detailChanged = nextDetail !== this._lastDetailLevel;
+      if (biomeChanged || detailChanged) {
+        const eng = this._engine;
+        const oldHw = eng._roadHalfWidthFromBlend(eng._laneBlendAt(eng.camS));
+        const prevOriginX = eng.originSpineX;
+
+        eng.pinnedBiome = BIOME_KEYS.indexOf(nextBiome);
+        eng.originSpineX = eng._spineXAt(eng.originS);
+        const dOriginX = eng.originSpineX - prevOriginX;
+        if (abs(dOriginX) > 1e-6) {
+          for (let i = 0; i < MAX_ROOST; i++) {
+            if (eng.roostActive[i]) {
+              eng.roostX[i] -= dOriginX;
+            }
+          }
+        }
+        eng._syncBiomeColorsAt(eng.camS, true);
+
+        if (biomeChanged && eng.offroadState !== 0) {
+          eng._remapActiveOffroadToCurrentBiome(oldHw);
+        }
+
         const detailScale =
           nextDetail === "low" ? 0.55 : nextDetail === "high" ? 1.35 : 1.0;
-        this._engine._rebuildAllChunks(detailScale);
-        this._engine._realignTrafficToOpenLanes();
+        eng._rebuildAllChunks(detailScale);
+
+        if (biomeChanged) {
+          eng._realignTrafficToOpenLanes(eng.offroadState !== 0);
+        }
         this._lastBiomeMode = nextBiome;
         this._lastDetailLevel = nextDetail;
       }
@@ -7637,12 +9886,21 @@ class EndlessRoadtripCard extends HTMLElement {
   }
 
   _startAnimationLoop() {
-    if (this._rafId !== null) return;
+    if (this._rafId !== null || !this.isConnected || this._pickerPreviewMode) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     const now = performance.now();
     this._lastSimTime = now;
     this._lastDrawTime = now - FRAME_INTERVAL_MS;
 
     const tick = (ts) => {
+      if (
+        !this.isConnected ||
+        this._pickerPreviewMode ||
+        (typeof document !== "undefined" && document.hidden)
+      ) {
+        this._rafId = null;
+        return;
+      }
       const elapsedDraw = ts - this._lastDrawTime;
       if (elapsedDraw >= FRAME_INTERVAL_MS - 0.5 || this._forceImmediateRedraw) {
         const dt = clamp((ts - this._lastSimTime) / 1000.0, 0.001, 0.08);
@@ -7673,6 +9931,7 @@ class EndlessRoadtripCard extends HTMLElement {
 
     if (this._engine) {
       this._engine.render(w, h, dt, this._config, this._hass);
+      this._syncOffroadButtonState(false);
       return;
     }
 
@@ -7715,12 +9974,12 @@ if (!window.customCards.some((card) => card.type === CARD_TAG)) {
 
 if (typeof window !== "undefined") {
   window.__forgeHaLoggedCards = window.__forgeHaLoggedCards || new Set();
-  if (!window.__forgeHaLoggedCards.has("endless-roadtrip")) {
-    window.__forgeHaLoggedCards.add("endless-roadtrip");
+  if (!window.__forgeHaLoggedCards.has(CARD_TAG)) {
+    window.__forgeHaLoggedCards.add(CARD_TAG);
     console.info(
-      `%c ${"Endless Roadtrip"} %c v1.0.1 `,
-      "background:#0ea5e9;color:#082f49;font-weight:700;padding:2px 6px;border-radius:4px 0 0 4px;",
-      "background:#1e293b;color:#f8fafc;font-weight:600;padding:2px 6px;border-radius:0 4px 4px 0;"
+      `%c ${CARD_TITLE} %c v${CARD_VERSION} `,
+      "background:#03a9f4;color:#ffffff;font-weight:700;padding:2px 6px;border-radius:4px 0 0 4px;",
+      "background:#212121;color:#ffffff;font-weight:600;padding:2px 6px;border-radius:0 4px 4px 0;"
     );
   }
 }

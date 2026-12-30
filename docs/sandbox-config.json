@@ -1,0 +1,25 @@
+{
+  "slug": "endless-roadtrip",
+  "domain": "endless_roadtrip",
+  "target_type": "card",
+  "card_title": "Endless Roadtrip",
+  "card_description": "Self-contained, silent, zero-helper Home Assistant custom Lovelace card rendering a continuous first-person POV Jeep roadtrip in raw WebGL 2—complete with periodic dirty, messy 4x4 off-road excursions tailored to each landscape—built on the `forge-ha` standalone architecture for Google Nest Hub, wall tablets, Companion App, and ambient dashboards.",
+  "version": "1.0.2",
+  "github_owner": "neural-tinker",
+  "repo_name": "endless-roadtrip",
+  "repo_url": "https://github.com/neural-tinker/endless-roadtrip",
+  "pages_url": "https://neural-tinker.github.io/endless-roadtrip/",
+  "custom_sandbox": true,
+  "use_generic_entities": false,
+  "bundles": [
+    {
+      "tag": "endless-roadtrip",
+      "title": "Endless Roadtrip",
+      "candidates": [
+        "./endless-roadtrip.js",
+        "../endless-roadtrip.js"
+      ]
+    }
+  ],
+  "extra_entities": {}
+}

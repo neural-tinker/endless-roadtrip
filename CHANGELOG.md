@@ -4,6 +4,16 @@ All notable changes to **Endless Roadtrip** (`endless-roadtrip`) are documented 
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-30
+
+### Added
+- Periodic real-time (`~5 min` default, configurable `1–15 min`) and on-demand (`mdi:terrain` button) **Off-Road Jeep Excursions** across six biome-tailored 3D trail courses (*Muddy Forest Bog*, *Rocky Foothill Climb*, *Beach Dunes & Sand*, *Jungle Mud Washout*, *Backlot Dirt Whoops*, *Riverbank Rubble Scramble*) with 3D fender roost particles, chunky windshield mud/sand splatter scrubbed by the dual wipers, progressive hood/fender grime that weathers off back on the highway, and an amber `4X4` OLED cluster telltale.
+- Top-of-drawer **Admin Lock** (`admin_lock: true` default, visible strictly to Home Assistant Admins) and native 7-intent **Companion App Haptics** (`haptics: true`, zero audio).
+
+### Changed
+- Upgraded `weather_entity` in `<endless-roadtrip-editor>` to native `<ha-selector>` (with View-Mode chunk warming, domain-diffed `hass` caching, and `0` `<datalist>`), switched corner chrome to MDI-first `<ha-icon>` controls, and aligned `.settings-drawer` to non-`transform` `inset-inline-end` positioning.
+- Added a domain-tailored Static GitHub Pages Interactive Sandbox (`docs/` + `.github/workflows/pages.yml`) and streamlined `README.md` with 100% YAML configuration parity.
+
 ## [1.0.1] - 2026-11-28
 
 ### Changed
